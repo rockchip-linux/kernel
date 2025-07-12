@@ -1638,6 +1638,18 @@ config VIDEO_JX_F37
 	  To compile this driver as a module, choose M here: the
 	  module will be called jx_f37.
 
+config VIDEO_JX_F57
+	tristate "SOI JX_F57 sensor support"
+	depends on I2C && VIDEO_V4L2
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  This is a Video4Linux2 sensor driver for the Soi
+	  JX_F57 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called jx_f57.
+
 config VIDEO_JX_H62
 	tristate "Soi JX_H62 sensor support"
 	depends on I2C && VIDEO_V4L2
