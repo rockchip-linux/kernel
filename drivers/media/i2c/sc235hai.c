@@ -82,7 +82,7 @@
 #define SC235HAI_REG_MAX_SEXPOSURE_L	0x3e24
 
 #define SC235HAI_GAIN_MIN		0x20
-#define SC235HAI_GAIN_MAX		(117 * 16 * 32)       // 116.55*15.875*32
+#define SC235HAI_GAIN_MAX		(59207)       // 116.55*15.875*32
 #define SC235HAI_GAIN_STEP		1
 #define SC235HAI_GAIN_DEFAULT		0x40
 #define SC235HAI_LGAIN			0
@@ -652,7 +652,7 @@ static int sc235hai_set_gain_reg(struct sc235hai *sc235hai, u32 total_gain, int 
 
 	total_gain = total_gain * 32;
 	if (total_gain < SC235HAI_GAIN_MIN * 32)
-		total_gain = SC235HAI_GAIN_MIN;
+		total_gain = SC235HAI_GAIN_MIN * 32;
 	else if (total_gain > SC235HAI_GAIN_MAX * 32)
 		total_gain = SC235HAI_GAIN_MAX * 32;
 
@@ -671,7 +671,7 @@ static int sc235hai_set_gain_reg(struct sc235hai *sc235hai, u32 total_gain, int 
 		Coarse_gain = 1; DIG_gain = 1;
 		Coarse_gain_reg = 0x80;
 		DIG_gain_reg = 0x0; DIG_Fine_gain_reg = 0x80;
-	} else if (total_gain < 15115) {	/* 7.4x ~ 14.8x  1024 * 14.8 = 15115*/
+	} else if (total_gain < 15155) {	/* 7.4x ~ 14.8x  1024 * 14.8 = 15155*/
 		Dcg_gainx100 = 370;
 		Coarse_gain = 2; DIG_gain = 1;
 		Coarse_gain_reg = 0x81;
