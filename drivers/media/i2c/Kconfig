@@ -2353,6 +2353,16 @@ config VIDEO_MIS8001
 	  This is a Video4Linux2 sensor driver for the ImageDesign
 	  MIS8001 camera.
 
+config VIDEO_MIS80W1
+	tristate "ImageDesign mis80w1 sensor support"
+	depends on I2C && VIDEO_V4L2
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  This is a Video4Linux2 sensor driver for the ImageDesign
+	  MIS80W1 low-light sensor camera.
+
 config VIDEO_MT9M001
 	tristate "mt9m001 support"
 	depends on I2C && VIDEO_V4L2
