@@ -652,11 +652,22 @@ static __maybe_unused const struct regval sc200ai_interal_sync_master_stop_regs[
 	{REG_NULL, 0x00},
 };
 
+/* master fsync wired to slave efsync input pad */
 static __maybe_unused const struct regval sc200ai_interal_sync_slaver_start_regs[] = {
 	{0x3222, 0x02}, //slave mode
 	{0x3230, 0x00},
 	{0x3231, 0x04}, //Rows Before Read
-	{0x3224, 0x82}, //fsync trigger
+	{0x3224, 0x82}, //fsync trigger on efsync input pad
+	{REG_NULL, 0x00},
+};
+
+/* master fsync wired to slave fsync input pad */
+static const struct regval sc200ai_interal_sync_slaver_fsyncin_start_regs[] = {
+	{0x3222, 0x02}, //slave mode
+	{0x3230, 0x00},
+	{0x3231, 0x04}, //Rows Before Read
+	{0x300a, 0x22}, //fsync as input PAD
+	{0x3224, 0x92}, //fsync trigger on fsync input pad
 	{REG_NULL, 0x00},
 };
 
@@ -1692,6 +1703,7 @@ static long sc200ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		if (sync_mode) {
 			sc200ai->sync_mode = *sync_mode;
 			dev_info(&sc200ai->client->dev, "set sync mode is: %s\n",
+				 (*sync_mode == NO_SYNC_MODE) ? "no_sync" :
 				 ((*sync_mode == EXTERNAL_MASTER_MODE) ||
 				  (*sync_mode == SLAVE_MODE)) ? "secondary" : "primary");
 		} else {
@@ -1898,10 +1910,10 @@ static int __sc200ai_start_stream(struct sc200ai *sc200ai)
 						   sc200ai_interal_sync_master_start_regs);
 		} else if (sc200ai->sync_mode == EXTERNAL_MASTER_MODE) {
 			ret |= sc200ai_write_array(sc200ai->client,
-						   sc200ai_interal_sync_slaver_start_regs);
+						   sc200ai_interal_sync_slaver_fsyncin_start_regs);
 		} else if (sc200ai->sync_mode == SLAVE_MODE) {
 			ret |= sc200ai_write_array(sc200ai->client,
-						   sc200ai_interal_sync_slaver_start_regs);
+						   sc200ai_interal_sync_slaver_fsyncin_start_regs);
 		}
 		if (ret) {
 			dev_err(&sc200ai->client->dev,
