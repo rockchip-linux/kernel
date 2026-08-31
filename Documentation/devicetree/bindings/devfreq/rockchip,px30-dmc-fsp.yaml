@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/devfreq/rockchip,px30-dmc-fsp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Rockchip PX30/PX30S DMC FSP (DDR Frequency Set Point) device
+
+maintainers:
+  - Zhihuan He <huan.he@rock-chips.com>
+
+description: |
+  The DMC FSP node describes the board-specific DDR Frequency Set Point
+  (FSP) parameters of the PX30/PX30S dynamic memory controller. It is a
+  data node without MMIO resources: the DDR driver in ARM Trusted
+  Firmware (BL31) parses this node from the HW_CONFIG device tree blob
+  and uses the parameter set matching the memory type populated on the
+  board to program the DDR frequency set points and perform DDR
+  frequency scaling (DMC DVFS) on SMC requests from the kernel devfreq
+  driver.
+
+properties:
+  compatible:
+    enum:
+      - rockchip,px30-dmc-fsp
+      - rockchip,px30s-dmc-fsp
+
+  debug_print_level:
+    description: |
+      Debug print level of the DDR driver in ARM Trusted Firmware.
+      0 disables the debug log.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 0
+
+  phy_de_skew_en:
+    description: |
+      When set, PHY de-skew calibration is performed while switching
+      the DDR frequency.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+
+  ddr_timing:
+    description:
+      Phandle to the common DDR timing node shared with the DMC node.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  ddr3_params:
+    description:
+      Phandle to the board DDR3 FSP parameter node, used when DDR3 is
+      populated.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  ddr4_params:
+    description:
+      Phandle to the board DDR4 FSP parameter node, used when DDR4 is
+      populated.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  lpddr2_params:
+    description:
+      Phandle to the board LPDDR2 FSP parameter node, used when LPDDR2
+      is populated.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  lpddr3_params:
+    description:
+      Phandle to the board LPDDR3 FSP parameter node, used when LPDDR3
+      is populated.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  lpddr4_params:
+    description:
+      Phandle to the board LPDDR4 FSP parameter node, used when LPDDR4
+      is populated.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    ddr_timing: ddr-timing {
+    };
+
+    ddr3_params: ddr3-params {
+    };
+    ddr4_params: ddr4-params {
+    };
+    lpddr2_params: lpddr2-params {
+    };
+    lpddr3_params: lpddr3-params {
+    };
+
+    dmc-fsp {
+        compatible = "rockchip,px30-dmc-fsp";
+        debug_print_level = <0>;
+        phy_de_skew_en = <1>;
+        ddr3_params = <&ddr3_params>;
+        ddr4_params = <&ddr4_params>;
+        lpddr2_params = <&lpddr2_params>;
+        lpddr3_params = <&lpddr3_params>;
+        ddr_timing = <&ddr_timing>;
+        status = "okay";
+    };
+...
