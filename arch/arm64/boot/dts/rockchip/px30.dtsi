@@ -15,6 +15,7 @@
 #include <dt-bindings/suspend/rockchip-px30.h>
 #include <dt-bindings/thermal/thermal.h>
 #include "px30-dram-default-timing.dtsi"
+#include "px30-dram-dmc-fsp-timing.dtsi"
 #include "px30s-dram-default-timing.dtsi"
 
 / {
@@ -2100,6 +2101,19 @@
 		lpddr4_params = <&lpddr4_params>;
 		ddr_timing = <&ddr_timing>;
 		status = "okay";
+	};
+
+	px30_dmc_fsp: px30-dmc-fsp {
+		compatible = "rockchip,px30-dmc-fsp";
+
+		debug_print_level = <0>;
+		phy_de_skew_en = <1>;
+		ddr3_params = <&px30_ddr3_params>;
+		ddr4_params = <&px30_ddr4_params>;
+		lpddr2_params = <&px30_lpddr2_params>;
+		lpddr3_params = <&px30_lpddr3_params>;
+		ddr_timing = <&ddr_timing>;
+		status = "disabled";
 	};
 
 	dmc_opp_table: dmc-opp-table {

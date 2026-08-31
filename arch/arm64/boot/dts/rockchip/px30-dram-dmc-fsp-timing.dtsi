@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Rockchip Electronics Co., Ltd.
+ */
+
+#include <dt-bindings/clock/rockchip-ddr.h>
+#include <dt-bindings/memory/px30-dram.h>
+
+/ {
+	px30_ddr3_params: px30-ddr3-params {
+		/* version information */
+		version = <0x101>;
+		expanded_version = <IGNORE_THIS>;
+		reserved = <IGNORE_THIS>;
+		/* freq info, freq_0 is final frequency, unit: MHz */
+		freq_0 = <666>;
+		freq_1 = <194>;
+		freq_2 = <328>;
+		freq_3 = <450>;
+		freq_4 = <IGNORE_THIS>;
+		freq_5 = <IGNORE_THIS>;
+		/* power save setting */
+		pd_idle = <13>;
+		sr_idle = <93>;
+		sr_mc_gate_idle = <0>;
+		srpd_lite_idle = <0>;
+		standby_idle = <0>;
+		pd_dis_freq = <1066>;
+		sr_dis_freq = <800>;
+		dram_dll_dis_freq = <300>;
+		phy_dll_dis_freq = <400>;
+		/* drv when odt on */
+		phy_dq_drv_odten = <34>;
+		phy_ca_drv_odten = <34>;
+		phy_clk_drv_odten = <45>;
+		dram_dq_drv_odten = <40>;
+		/* drv when odt off */
+		phy_dq_drv_odtoff = <34>;
+		phy_ca_drv_odtoff = <34>;
+		phy_clk_drv_odtoff = <45>;
+		dram_dq_drv_odtoff = <40>;
+		/* odt info */
+		dram_odt = <120>;
+		phy_odt = <225>;
+		phy_odt_puup_en = <1>;
+		phy_odt_pudn_en = <1>;
+		/* odt enable freq */
+		dram_dq_odt_en_freq = <400>;
+		phy_odt_en_freq = <400>;
+		/* slew rate when odt enable */
+		phy_dq_sr_odten = <0x4>;
+		phy_ca_sr_odten = <0x4>;
+		phy_clk_sr_odten = <0x4>;
+		/* slew rate when odt disable */
+		phy_dq_sr_odtoff = <0x4>;
+		phy_ca_sr_odtoff = <0x4>;
+		phy_clk_sr_odtoff = <0x4>;
+		/* ssmod setting*/
+		ssmod_downspread = <0>;
+		ssmod_div = <0>;
+		ssmod_spread = <0>;
+		/* 2T mode */
+		mode_2t = <IGNORE_THIS>;
+		/* speed bin */
+		speed_bin = <DDR3_DEFAULT>;
+		/* dram extended temperature support */
+		dram_ext_temp = <0>;
+		/* byte map */
+		byte_map = <IGNORE_THIS>;
+		/* dq map */
+		dq_map_cs0_dq_l = <IGNORE_THIS>;
+		dq_map_cs0_dq_h = <IGNORE_THIS>;
+		dq_map_cs1_dq_l = <IGNORE_THIS>;
+		dq_map_cs1_dq_h = <IGNORE_THIS>;
+	};
+
+	px30_ddr4_params: px30-ddr4-params {
+		/* version information */
+		version = <0x101>;
+		expanded_version = <IGNORE_THIS>;
+		reserved = <IGNORE_THIS>;
+		/* freq info, freq_0 is final frequency, unit: MHz */
+		freq_0 = <666>;
+		freq_1 = <194>;
+		freq_2 = <328>;
+		freq_3 = <450>;
+		freq_4 = <IGNORE_THIS>;
+		freq_5 = <IGNORE_THIS>;
+		/* power save setting */
+		pd_idle = <13>;
+		sr_idle = <93>;
+		sr_mc_gate_idle = <0>;
+		srpd_lite_idle = <0>;
+		standby_idle = <0>;
+		pd_dis_freq = <1066>;
+		sr_dis_freq = <800>;
+		dram_dll_dis_freq = <625>;
+		phy_dll_dis_freq = <400>;
+		/* drv when odt on */
+		phy_dq_drv_odten = <34>;
+		phy_ca_drv_odten = <34>;
+		phy_clk_drv_odten = <43>;
+		dram_dq_drv_odten = <34>;
+		/* drv when odt off */
+		phy_dq_drv_odtoff = <34>;
+		phy_ca_drv_odtoff = <34>;
+		phy_clk_drv_odtoff = <43>;
+		dram_dq_drv_odtoff = <34>;
+		/* odt info */
+		dram_odt = <240>;
+		phy_odt = <240>;
+		phy_odt_puup_en = <1>;
+		phy_odt_pudn_en = <1>;
+		/* odt enable freq */
+		dram_dq_odt_en_freq = <625>;
+		phy_odt_en_freq = <625>;
+		/* slew rate when odt enable */
+		phy_dq_sr_odten = <0x4>;
+		phy_ca_sr_odten = <0x4>;
+		phy_clk_sr_odten = <0x4>;
+		/* slew rate when odt disable */
+		phy_dq_sr_odtoff = <0x1>;
+		phy_ca_sr_odtoff = <0x4>;
+		phy_clk_sr_odtoff = <0x4>;
+		/* ssmod setting*/
+		ssmod_downspread = <0>;
+		ssmod_div = <0>;
+		ssmod_spread = <0>;
+		/* 2T mode */
+		mode_2t = <IGNORE_THIS>;
+		/* speed bin */
+		speed_bin = <DDR4_DEFAULT>;
+		/* dram extended temperature support */
+		dram_ext_temp = <0>;
+		/* byte map */
+		byte_map = <IGNORE_THIS>;
+		/* dq map */
+		dq_map_cs0_dq_l = <IGNORE_THIS>;
+		dq_map_cs0_dq_h = <IGNORE_THIS>;
+		dq_map_cs1_dq_l = <IGNORE_THIS>;
+		dq_map_cs1_dq_h = <IGNORE_THIS>;
+	};
+
+	px30_lpddr2_params: px30-lpddr2-params {
+		/* version information */
+		version = <0x101>;
+		expanded_version = <IGNORE_THIS>;
+		reserved = <IGNORE_THIS>;
+		/* freq info, freq_0 is final frequency, unit: MHz */
+		freq_0 = <528>;
+		freq_1 = <194>;
+		freq_2 = <328>;
+		freq_3 = <450>;
+		freq_4 = <IGNORE_THIS>;
+		freq_5 = <IGNORE_THIS>;
+		/* power save setting */
+		pd_idle = <13>;
+		sr_idle = <93>;
+		sr_mc_gate_idle = <0>;
+		srpd_lite_idle = <0>;
+		standby_idle = <0>;
+		pd_dis_freq = <1066>;
+		sr_dis_freq = <800>;
+		dram_dll_dis_freq = <IGNORE_THIS>;
+		phy_dll_dis_freq = <400>;
+		/* drv when odt on */
+		phy_dq_drv_odten = <34>;
+		phy_ca_drv_odten = <34>;
+		phy_clk_drv_odten = <43>;
+		dram_dq_drv_odten = <34>;
+		/* drv when odt off */
+		phy_dq_drv_odtoff = <34>;
+		phy_ca_drv_odtoff = <34>;
+		phy_clk_drv_odtoff = <43>;
+		dram_dq_drv_odtoff = <34>;
+		/* odt info */
+		dram_odt = <0>;
+		phy_odt = <0>;
+		phy_odt_puup_en = <0>;
+		phy_odt_pudn_en = <0>;
+		/* odt enable freq */
+		dram_dq_odt_en_freq = <666>;
+		phy_odt_en_freq = <666>;
+		/* slew rate when odt enable */
+		phy_dq_sr_odten = <0x4>;
+		phy_ca_sr_odten = <0x4>;
+		phy_clk_sr_odten = <0x4>;
+		/* slew rate when odt disable */
+		phy_dq_sr_odtoff = <0x4>;
+		phy_ca_sr_odtoff = <0x4>;
+		phy_clk_sr_odtoff = <0x4>;
+		/* ssmod setting*/
+		ssmod_downspread = <0>;
+		ssmod_div = <0>;
+		ssmod_spread = <0>;
+		/* 2T mode */
+		mode_2t = <IGNORE_THIS>;
+		/* speed bin */
+		speed_bin = <IGNORE_THIS>;
+		/* dram extended temperature support */
+		dram_ext_temp = <0>;
+		/* byte map */
+		byte_map = <IGNORE_THIS>;
+		/* dq map */
+		dq_map_cs0_dq_l = <IGNORE_THIS>;
+		dq_map_cs0_dq_h = <IGNORE_THIS>;
+		dq_map_cs1_dq_l = <IGNORE_THIS>;
+		dq_map_cs1_dq_h = <IGNORE_THIS>;
+	};
+
+	px30_lpddr3_params: px30-lpddr3-params {
+		/* version information */
+		version = <0x101>;
+		expanded_version = <IGNORE_THIS>;
+		reserved = <IGNORE_THIS>;
+		/* freq info, freq_0 is final frequency, unit: MHz */
+		freq_0 = <666>;
+		freq_1 = <194>;
+		freq_2 = <328>;
+		freq_3 = <450>;
+		freq_4 = <IGNORE_THIS>;
+		freq_5 = <IGNORE_THIS>;
+		/* power save setting */
+		pd_idle = <13>;
+		sr_idle = <93>;
+		sr_mc_gate_idle = <0>;
+		srpd_lite_idle = <0>;
+		standby_idle = <0>;
+		pd_dis_freq = <1066>;
+		sr_dis_freq = <800>;
+		dram_dll_dis_freq = <IGNORE_THIS>;
+		phy_dll_dis_freq = <400>;
+		/* drv when odt on */
+		phy_dq_drv_odten = <34>;
+		phy_ca_drv_odten = <34>;
+		phy_clk_drv_odten = <43>;
+		dram_dq_drv_odten = <40>;
+		/* drv when odt off */
+		phy_dq_drv_odtoff = <34>;
+		phy_ca_drv_odtoff = <34>;
+		phy_clk_drv_odtoff = <43>;
+		dram_dq_drv_odtoff = <40>;
+		/* odt info */
+		dram_odt = <240>;
+		phy_odt = <240>;
+		phy_odt_puup_en = <1>;
+		phy_odt_pudn_en = <1>;
+		/* odt enable freq */
+		dram_dq_odt_en_freq = <400>;
+		phy_odt_en_freq = <400>;
+		/* slew rate when odt enable */
+		phy_dq_sr_odten = <0x4>;
+		phy_ca_sr_odten = <0x4>;
+		phy_clk_sr_odten = <0x4>;
+		/* slew rate when odt disable */
+		phy_dq_sr_odtoff = <0x4>;
+		phy_ca_sr_odtoff = <0x4>;
+		phy_clk_sr_odtoff = <0x4>;
+		/* ssmod setting*/
+		ssmod_downspread = <0>;
+		ssmod_div = <0>;
+		ssmod_spread = <0>;
+		/* 2T mode */
+		mode_2t = <IGNORE_THIS>;
+		/* speed bin */
+		speed_bin = <IGNORE_THIS>;
+		/* dram extended temperature support */
+		dram_ext_temp = <0>;
+		/* byte map */
+		byte_map = <IGNORE_THIS>;
+		/* dq map */
+		dq_map_cs0_dq_l = <IGNORE_THIS>;
+		dq_map_cs0_dq_h = <IGNORE_THIS>;
+		dq_map_cs1_dq_l = <IGNORE_THIS>;
+		dq_map_cs1_dq_h = <IGNORE_THIS>;
+	};
+
+};
