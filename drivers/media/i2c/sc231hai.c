@@ -649,7 +649,7 @@ static int sc231hai_set_gain_reg(struct sc231hai *sc231hai, u32 total_gain, int 
 
 	total_gain = total_gain * 32;
 	if (total_gain < SC231HAI_GAIN_MIN * 32)
-		total_gain = SC231HAI_GAIN_MIN;
+		total_gain = SC231HAI_GAIN_MIN * 32;
 	else if (total_gain > SC231HAI_GAIN_MAX * 32)
 		total_gain = SC231HAI_GAIN_MAX * 32;
 
