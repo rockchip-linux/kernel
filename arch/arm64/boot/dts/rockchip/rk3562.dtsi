@@ -1433,51 +1433,51 @@
 	};
 
 	pwm0: pwm@ff230000 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff230000 0x0 0x10>;
 		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm0m0_pins>;
-		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>, <&cru CLK_CAPTURE_PMU1_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm1: pwm@ff230010 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff230010 0x0 0x10>;
 		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_pins>;
-		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>, <&cru CLK_CAPTURE_PMU1_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm2: pwm@ff230020 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff230020 0x0 0x10>;
 		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm2m0_pins>;
-		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>, <&cru CLK_CAPTURE_PMU1_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm3: pwm@ff230030 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff230030 0x0 0x10>;
 		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm3m0_pins>;
-		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PMU1_PWM0>, <&cru PCLK_PMU1_PWM0>, <&cru CLK_CAPTURE_PMU1_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -2471,149 +2471,149 @@
 	};
 
 	pwm4: pwm@ff700000 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff700000 0x0 0x10>;
 		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm4m0_pins>;
-		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>, <&cru CLK_CAPTURE_PWM1_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm5: pwm@ff700010 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff700010 0x0 0x10>;
 		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm5m0_pins>;
-		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>, <&cru CLK_CAPTURE_PWM1_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm6: pwm@ff700020 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff700020 0x0 0x10>;
 		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm6m0_pins>;
-		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>, <&cru CLK_CAPTURE_PWM1_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm7: pwm@ff700030 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff700030 0x0 0x10>;
 		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm7m0_pins>;
-		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM1_PERI>, <&cru PCLK_PWM1_PERI>, <&cru CLK_CAPTURE_PWM1_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm8: pwm@ff710000 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff710000 0x0 0x10>;
 		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm8m0_pins>;
-		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>, <&cru CLK_CAPTURE_PWM2_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm9: pwm@ff710010 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff710010 0x0 0x10>;
 		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm9m0_pins>;
-		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>, <&cru CLK_CAPTURE_PWM2_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm10: pwm@ff710020 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff710020 0x0 0x10>;
 		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm10m0_pins>;
-		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>, <&cru CLK_CAPTURE_PWM2_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm11: pwm@ff710030 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff710030 0x0 0x10>;
 		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm11m0_pins>;
-		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2_PERI>, <&cru PCLK_PWM2_PERI>, <&cru CLK_CAPTURE_PWM2_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm12: pwm@ff720000 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff720000 0x0 0x10>;
 		interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm12m0_pins>;
-		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>, <&cru CLK_CAPTURE_PWM3_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm13: pwm@ff720010 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff720010 0x0 0x10>;
 		interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm13m0_pins>;
-		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>, <&cru CLK_CAPTURE_PWM3_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm14: pwm@ff720020 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff720020 0x0 0x10>;
 		interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm14m0_pins>;
-		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>, <&cru CLK_CAPTURE_PWM3_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
 	pwm15: pwm@ff720030 {
-		compatible = "rockchip,rk3562-pwm", "rockchip,rk3328-pwm";
+		compatible = "rockchip,rk3562-pwm", "rockchip,rv1126-pwm", "rockchip,rk3328-pwm";
 		reg = <0x0 0xff720030 0x0 0x10>;
 		interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm15m0_pins>;
-		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM3_PERI>, <&cru PCLK_PWM3_PERI>, <&cru CLK_CAPTURE_PWM3_PERI>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
