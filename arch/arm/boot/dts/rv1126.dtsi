@@ -961,8 +961,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm0m0_pins>;
-		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>, <&pmucru CLK_CAPTURE_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -973,8 +973,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm1m0_pins>;
-		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>, <&pmucru CLK_CAPTURE_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -985,8 +985,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm2m0_pins>;
-		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>, <&pmucru CLK_CAPTURE_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -998,8 +998,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm3m0_pins>;
-		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM0>, <&pmucru PCLK_PWM0>, <&pmucru CLK_CAPTURE_PWM0>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1010,8 +1010,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm4m0_pins>;
-		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>, <&pmucru CLK_CAPTURE_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1022,8 +1022,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm5m0_pins>;
-		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>, <&pmucru CLK_CAPTURE_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1034,8 +1034,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm6m0_pins>;
-		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>, <&pmucru CLK_CAPTURE_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1047,8 +1047,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm7m0_pins>;
-		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>;
-		clock-names = "pwm", "pclk";
+		clocks = <&pmucru CLK_PWM1>, <&pmucru PCLK_PWM1>, <&pmucru CLK_CAPTURE_PWM1>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1283,8 +1283,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm8m0_pins>;
-		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>, <&cru CLK_CAPTURE_PWM2>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1295,8 +1295,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm9m0_pins>;
-		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>, <&cru CLK_CAPTURE_PWM2>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1307,8 +1307,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm10m0_pins>;
-		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>, <&cru CLK_CAPTURE_PWM2>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
@@ -1320,8 +1320,8 @@
 		#pwm-cells = <3>;
 		pinctrl-names = "active";
 		pinctrl-0 = <&pwm11m0_pins>;
-		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>;
-		clock-names = "pwm", "pclk";
+		clocks = <&cru CLK_PWM2>, <&cru PCLK_PWM2>, <&cru CLK_CAPTURE_PWM2>;
+		clock-names = "pwm", "pclk", "osc";
 		status = "disabled";
 	};
 
