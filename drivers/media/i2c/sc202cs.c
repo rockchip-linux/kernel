@@ -10,7 +10,7 @@
  *
  */
 
-// #define DEBUG
+/* #define DEBUG */
 
 #include <linux/clk.h>
 #include <linux/device.h>
@@ -20,7 +20,6 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
@@ -42,7 +41,7 @@
 
 #define SC202CS_LANES			1
 #define SC202CS_BITS_PER_SAMPLE		10
-#define SC202CS_LINK_FREQ		360000000// 720Mbps
+#define SC202CS_LINK_FREQ		360000000 /* 720Mbps */
 
 #define PIXEL_RATE_WITH_360M_10BIT	(SC202CS_LINK_FREQ * 2 * \
 					SC202CS_LANES / SC202CS_BITS_PER_SAMPLE)
@@ -67,15 +66,16 @@
 #define	SC202CS_EXPOSURE_STEP		1
 #define SC202CS_VTS_MAX			0x7fff
 
-#define SC202CS_REG_ENABLE_AGC		0X3e03	//Need set 16'h3e03 Bit[3:0] to 4'hb for AGC control
+/* Need set 0x3e03 Bit[3:0] to 4'hb for AGC control */
+#define SC202CS_REG_ENABLE_AGC		0x3e03
 #define SC202CS_REG_DIG_GAIN		0x3e06
 #define SC202CS_REG_DIG_FINE_GAIN	0x3e07
 #define SC202CS_REG_ANA_GAIN		0x3e09
 
 #define SC202CS_GAIN_MIN		0x0040
-#define SC202CS_GAIN_MAX		(16 * 4 * 128)	//TotalGain*128=16*4*128
+#define SC202CS_GAIN_MAX		(16 * 2 * 255)	/* TotalGain*128=16*2*255 */
 #define SC202CS_GAIN_STEP		1
-#define SC202CS_GAIN_DEFAULT		0x80	// Total_gain = 1x
+#define SC202CS_GAIN_DEFAULT		0x80	/* Total_gain = 1x */
 
 #define SC202CS_REG_HIGH_TEMP_H		0x3974
 #define SC202CS_REG_HIGH_TEMP_L		0x3975
@@ -95,8 +95,8 @@
 #define SC202CS_FETCH_AGAIN_H(VAL)	(((VAL) >> 8) & 0x03)
 #define SC202CS_FETCH_AGAIN_L(VAL)	((VAL) & 0xFF)
 
-#define SC202CS_FETCH_MIRROR(VAL, ENABLE)	(ENABLE ? VAL | 0x06 : VAL & 0xf9)
-#define SC202CS_FETCH_FLIP(VAL, ENABLE)		(ENABLE ? VAL | 0x60 : VAL & 0x9f)
+#define SC202CS_FETCH_MIRROR(VAL, ENABLE)	((ENABLE) ? (VAL) | 0x06 : (VAL) & 0xf9)
+#define SC202CS_FETCH_FLIP(VAL, ENABLE)		((ENABLE) ? (VAL) | 0x60 : (VAL) & 0x9f)
 
 #define REG_DELAY			0xFFFE
 #define REG_NULL			0xFFFF
@@ -172,11 +172,12 @@ struct sc202cs {
 	u32			old_gain;
 	u32			standby_hw;
 	u32			cur_vts;
-	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
+	bool			is_regulators_enabled;
 	bool			is_first_streamoff;
 	bool			is_standby;
-	struct preisp_hdrae_exp_s init_hdrae_exp;
 	struct cam_sw_info	*cam_sw_inf;
 };
 
@@ -301,10 +302,11 @@ static const struct regval sc202cs_linear_10_1600x1200_30fps_regs[] = {
 	{0x3e00, 0x00},
 	{0x3e01, 0x4d},
 	{0x3e02, 0xc0},
+	{SC202CS_REG_ENABLE_AGC, 0x0b},
 	{0x3e09, 0x00},
 	{0x4509, 0x28},
 	{0x450d, 0x61},
-	{REG_DELAY, 0x0a},  //delay 10 ms
+	{REG_DELAY, 0x0a}, /* delay 10 ms */
 	{REG_NULL, 0x00},
 };
 
@@ -317,8 +319,8 @@ static const struct sc202cs_mode supported_modes[] = {
 			.denominator = 300000,
 		},
 		.exp_def = 0x4dc,
-		.hts_def = 0x0672,  //1650
-		.vts_def = 0x04e2,  //1250
+		.hts_def = 0x0672, /* 1650 */
+		.vts_def = 0x04e2, /* 1250 */
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.reg_list = sc202cs_linear_10_1600x1200_30fps_regs,
 		.hdr_mode = NO_HDR,
@@ -381,7 +383,7 @@ static int sc202cs_write_array(struct i2c_client *client,
 
 	for (i = 0; ret == 0 && regs[i].addr != REG_NULL; i++) {
 		if (regs[i].addr == REG_DELAY) {
-			dev_info(&client->dev, "delay %d ms\n", regs[i].val);
+			dev_dbg(&client->dev, "delay %d ms\n", regs[i].val);
 			usleep_range(regs[i].val * 1000, regs[i].val * 1000 + 1000);
 			continue;
 		}
@@ -438,36 +440,37 @@ static int sc202cs_set_gain_reg(struct sc202cs *sc202cs, u32 gain)
 	if (gain == sc202cs->old_gain)
 		return 0;
 
-	dev_info(dev, "=>set gain[%d]\n", gain);
+	dev_dbg(dev, "=>set gain[%d]\n", gain);
 
-	//How to convert a_gain to reg  value
-	// Total_gain = again * dgain
-	// isp converted reg value = Total_gain * 128
-
-	total_gain = gain >> 7;   //div 128
+	/*
+	 * How to convert a_gain to reg value
+	 * Total_gain = again * dgain
+	 * isp converted reg value = Total_gain * 128
+	 */
+	total_gain = gain >> 7; /* div 128 */
 
 	if (total_gain <= 1)
 		total_gain = 1;
-	else if (total_gain > 64)	// 64 = 16 * 4 = 64
+	else if (total_gain > 64) /* 64 = 16 * 4 */
 		total_gain = 64;
 
 	if (total_gain < 2) {		/* start again 1.0x --2.0x */
 		coarse_again_reg = 0x00;
 		dgain_reg = 0x00;
-		dig_fine_reg =  gain & 0xFF;
-	} else if (gain < 4) {		/* 2.0x ~ 4x*/
+		dig_fine_reg = gain & 0xFF;
+	} else if (total_gain < 4) {	/* 2.0x ~ 4x */
 		coarse_again_reg = 0x01;
 		dgain_reg = 0x00;
 		dig_fine_reg = (gain >> 1) & 0xFF;
-	} else if (gain < 8) {		/* 4x ~ 8x */
+	} else if (total_gain < 8) {	/* 4x ~ 8x */
 		coarse_again_reg = 0x03;
 		dgain_reg = 0x00;
 		dig_fine_reg = (gain >> 2) & 0xFF;
-	} else if (gain < 16) {		/* 8x ~ 16x */
+	} else if (total_gain < 16) {	/* 8x ~ 16x */
 		coarse_again_reg = 0x07;
 		dgain_reg = 0x00;
 		dig_fine_reg = (gain >> 3) & 0xFF;
-	} else if (gain < 32) {		/* 16x ~ 32x */
+	} else if (total_gain < 32) {	/* 16x ~ 32x */
 		coarse_again_reg = 0x0f;
 		dgain_reg = 0x00;
 		dig_fine_reg = (gain >> 4) & 0xFF;
@@ -477,8 +480,8 @@ static int sc202cs_set_gain_reg(struct sc202cs *sc202cs, u32 gain)
 		dig_fine_reg = (gain >> 5) & 0xFF;
 	}
 
-	dev_info(dev, "=>set Totalgain[%dx],again[0x%02x],dfine_gain[0x%02x],dgain[0x%02x]\n",
-		 total_gain, coarse_again_reg, dig_fine_reg, dgain_reg);
+	dev_dbg(dev, "=>set Totalgain[%dx],again[0x%02x],dfine_gain[0x%02x],dgain[0x%02x]\n",
+		total_gain, coarse_again_reg, dig_fine_reg, dgain_reg);
 
 	ret = sc202cs_write_reg(sc202cs->client,
 				SC202CS_REG_DIG_GAIN,
@@ -493,7 +496,8 @@ static int sc202cs_set_gain_reg(struct sc202cs *sc202cs, u32 gain)
 				 SC202CS_REG_VALUE_08BIT,
 				 coarse_again_reg);
 
-	sc202cs->old_gain = gain;
+	if (!ret)
+		sc202cs->old_gain = gain;
 	return ret;
 }
 
@@ -560,9 +564,10 @@ static int sc202cs_set_fmt(struct v4l2_subdev *sd,
 		__v4l2_ctrl_modify_range(sc202cs->vblank, vblank_def,
 					 SC202CS_VTS_MAX - mode->height,
 					 1, vblank_def);
-		__v4l2_ctrl_s_ctrl(sc202cs->link_freq, mode->mipi_freq_idx);
-		pixel_rate = (u32)link_freq_menu_items[mode->mipi_freq_idx] /
-			     mode->bpp * 2 * SC202CS_LANES;
+		if (sc202cs->link_freq)
+			__v4l2_ctrl_s_ctrl(sc202cs->link_freq, mode->mipi_freq_idx);
+		pixel_rate = div_u64((u64)link_freq_menu_items[mode->mipi_freq_idx] *
+				 2 * SC202CS_LANES, mode->bpp);
 		__v4l2_ctrl_s_ctrl_int64(sc202cs->pixel_rate, pixel_rate);
 		sc202cs->cur_fps = mode->max_fps;
 		sc202cs->cur_vts = mode->vts_def;
@@ -636,18 +641,20 @@ static int sc202cs_enum_frame_sizes(struct v4l2_subdev *sd,
 static int sc202cs_enable_test_pattern(struct sc202cs *sc202cs, u32 pattern)
 {
 	u32 val = 0;
-	int ret = 0;
+	int ret;
 
 	ret = sc202cs_read_reg(sc202cs->client, SC202CS_REG_TEST_PATTERN,
 			       SC202CS_REG_VALUE_08BIT, &val);
+	if (ret)
+		return ret;
+
 	if (pattern)
 		val |= SC202CS_TEST_PATTERN_BIT_MASK;
 	else
 		val &= ~SC202CS_TEST_PATTERN_BIT_MASK;
 
-	ret |= sc202cs_write_reg(sc202cs->client, SC202CS_REG_TEST_PATTERN,
+	return sc202cs_write_reg(sc202cs->client, SC202CS_REG_TEST_PATTERN,
 				 SC202CS_REG_VALUE_08BIT, val);
-	return ret;
 }
 
 static int sc202cs_g_frame_interval(struct v4l2_subdev *sd,
@@ -656,6 +663,10 @@ static int sc202cs_g_frame_interval(struct v4l2_subdev *sd,
 	struct sc202cs *sc202cs = to_sc202cs(sd);
 	const struct sc202cs_mode *mode = sc202cs->cur_mode;
 
+	/*
+	 * Do not take mutex here: may be called from interrupt context
+	 * (e.g. ISP sof/eof), sleeping lock would hang.
+	 */
 	if (sc202cs->streaming)
 		fi->interval = sc202cs->cur_fps;
 	else
@@ -696,24 +707,33 @@ static int sc202cs_s_frame_interval(struct v4l2_subdev *sd,
 	s64 h_blank, vblank_def;
 	int fps;
 
-	if (sc202cs->streaming)
-		return -EBUSY;
+	mutex_lock(&sc202cs->mutex);
 
-	if (fi->pad != 0)
+	if (sc202cs->streaming) {
+		mutex_unlock(&sc202cs->mutex);
+		return -EBUSY;
+	}
+
+	if (fi->pad != 0) {
+		mutex_unlock(&sc202cs->mutex);
 		return -EINVAL;
+	}
 
 	if (fract->numerator == 0) {
+		mutex_unlock(&sc202cs->mutex);
 		v4l2_err(sd, "error param, check interval param\n");
 		return -EINVAL;
 	}
 	fps = DIV_ROUND_CLOSEST(fract->denominator, fract->numerator);
 	mode = sc202cs_find_mode(sc202cs, fps);
 	if (mode == NULL) {
+		mutex_unlock(&sc202cs->mutex);
 		v4l2_err(sd, "couldn't match fi\n");
 		return -EINVAL;
 	}
 
 	sc202cs->cur_mode = mode;
+	sc202cs->cur_vts = mode->vts_def;
 
 	h_blank = mode->hts_def - mode->width;
 	__v4l2_ctrl_modify_range(sc202cs->hblank, h_blank,
@@ -723,6 +743,7 @@ static int sc202cs_s_frame_interval(struct v4l2_subdev *sd,
 				 SC202CS_VTS_MAX - mode->height,
 				 1, vblank_def);
 	sc202cs->cur_fps = mode->max_fps;
+	mutex_unlock(&sc202cs->mutex);
 	return 0;
 }
 
@@ -760,6 +781,64 @@ static int sc202cs_get_channel_info(struct sc202cs *sc202cs, struct rkmodule_cha
 	return 0;
 }
 
+static long sc202cs_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg);
+
+static int sc202cs_quick_stream_hw(struct sc202cs *sc202cs, u32 stream)
+{
+	struct device *dev = &sc202cs->client->dev;
+	int ret = 0;
+
+	if (stream) {
+		if (!IS_ERR(sc202cs->pwdn_gpio))
+			gpiod_set_value_cansleep(sc202cs->pwdn_gpio, 1);
+		/*
+		 * Make sure __v4l2_ctrl_handler_setup can be called correctly.
+		 * Sensor may lose register settings after pwdn, force gain re-apply.
+		 */
+		sc202cs->is_standby = false;
+		sc202cs->old_gain = 0;
+
+#if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
+		if (v4l2_ctrl_handler_setup(&sc202cs->ctrl_handler))
+			dev_err(dev, "v4l2_ctrl_handler_setup fail!");
+#endif
+		ret |= sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
+					 SC202CS_REG_VALUE_08BIT,
+					 SC202CS_MODE_STREAMING);
+		dev_info(dev, "quickstream, streaming on: exit hw standby mode\n");
+	} else {
+		ret = sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
+					SC202CS_REG_VALUE_08BIT,
+					SC202CS_MODE_SW_STANDBY);
+		if (!IS_ERR(sc202cs->pwdn_gpio))
+			gpiod_set_value_cansleep(sc202cs->pwdn_gpio, 0);
+		dev_info(dev, "quickstream, streaming off: enter hw standby mode\n");
+		sc202cs->is_standby = true;
+	}
+
+	return ret;
+}
+
+static int sc202cs_quick_stream_sw(struct sc202cs *sc202cs, u32 stream)
+{
+	struct device *dev = &sc202cs->client->dev;
+	int ret;
+
+	if (stream) {
+		ret = sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
+					SC202CS_REG_VALUE_08BIT,
+					SC202CS_MODE_STREAMING);
+		dev_info(dev, "quickstream, streaming on: exit soft standby mode\n");
+	} else {
+		ret = sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
+					SC202CS_REG_VALUE_08BIT,
+					SC202CS_MODE_SW_STANDBY);
+		dev_info(dev, "quickstream, streaming off: enter soft standby mode\n");
+	}
+
+	return ret;
+}
+
 static long sc202cs_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	struct sc202cs *sc202cs = to_sc202cs(sd);
@@ -787,63 +866,11 @@ static long sc202cs_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		}
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
-
 		stream = *((u32 *)arg);
-
-		if (sc202cs->standby_hw) { // hardware standby
-			if (stream) {
-				if (!IS_ERR(sc202cs->pwdn_gpio))
-					gpiod_set_value_cansleep(sc202cs->pwdn_gpio, 1);
-				// Make sure __v4l2_ctrl_handler_setup can be called correctly
-				sc202cs->is_standby = false;
-
-#if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
-				if (__v4l2_ctrl_handler_setup(&sc202cs->ctrl_handler))
-					dev_err(&sc202cs->client->dev, "__v4l2_ctrl_handler_setup fail!");
-				if (sc202cs->cur_mode->hdr_mode != NO_HDR) {
-					if (sc202cs->cam_sw_inf) {
-						ret = sc202cs_ioctl(&sc202cs->subdev,
-								    PREISP_CMD_SET_HDRAE_EXP,
-								    &sc202cs->cam_sw_inf->hdr_ae);
-						if (ret) {
-							dev_err(&sc202cs->client->dev,
-								"init exp fail in hdr mode\n");
-							return ret;
-						}
-					}
-				}
-#endif
-
-				ret |= sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
-							 SC202CS_REG_VALUE_08BIT,
-							 SC202CS_MODE_STREAMING);
-
-				dev_info(&sc202cs->client->dev, "quickstream, streaming on: exit hw standby mode\n");
-			} else {
-				ret = sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
-							SC202CS_REG_VALUE_08BIT,
-							SC202CS_MODE_SW_STANDBY);
-
-				if (!IS_ERR(sc202cs->pwdn_gpio))
-					gpiod_set_value_cansleep(sc202cs->pwdn_gpio, 0);
-
-				dev_info(&sc202cs->client->dev, "quickstream, streaming off: enter hw standby mode\n");
-				sc202cs->is_standby = true;
-			}
-		} else {	// software standby
-			if (stream) {
-				ret |= sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
-							 SC202CS_REG_VALUE_08BIT,
-							 SC202CS_MODE_STREAMING);
-				dev_info(&sc202cs->client->dev, "quickstream, streaming on: exit soft standby mode\n");
-			} else {
-				ret = sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
-							SC202CS_REG_VALUE_08BIT,
-							SC202CS_MODE_SW_STANDBY);
-				dev_info(&sc202cs->client->dev, "quickstream, streaming off: enter soft standby mode\n");
-			}
-		}
-
+		if (sc202cs->standby_hw)
+			ret = sc202cs_quick_stream_hw(sc202cs, stream);
+		else
+			ret = sc202cs_quick_stream_sw(sc202cs, stream);
 		break;
 	case RKMODULE_GET_CHANNEL_INFO:
 		ch_info = (struct rkmodule_channel_info *)arg;
@@ -863,9 +890,7 @@ static long sc202cs_compat_ioctl32(struct v4l2_subdev *sd,
 {
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
-	struct rkmodule_awb_cfg *cfg;
 	struct rkmodule_hdr_cfg *hdr;
-	struct preisp_hdrae_exp_s *hdrae;
 	struct rkmodule_channel_info *ch_info;
 	long ret;
 	u32 stream = 0;
@@ -885,20 +910,6 @@ static long sc202cs_compat_ioctl32(struct v4l2_subdev *sd,
 				ret = -EFAULT;
 		}
 		kfree(inf);
-		break;
-	case RKMODULE_AWB_CFG:
-		cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
-		if (!cfg) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		ret = copy_from_user(cfg, up, sizeof(*cfg));
-		if (!ret)
-			ret = sc202cs_ioctl(sd, cmd, cfg);
-		else
-			ret = -EFAULT;
-		kfree(cfg);
 		break;
 	case RKMODULE_GET_HDR_CFG:
 		hdr = kzalloc(sizeof(*hdr), GFP_KERNEL);
@@ -928,20 +939,6 @@ static long sc202cs_compat_ioctl32(struct v4l2_subdev *sd,
 		else
 			ret = -EFAULT;
 		kfree(hdr);
-		break;
-	case PREISP_CMD_SET_HDRAE_EXP:
-		hdrae = kzalloc(sizeof(*hdrae), GFP_KERNEL);
-		if (!hdrae) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		ret = copy_from_user(hdrae, up, sizeof(*hdrae));
-		if (!ret)
-			ret = sc202cs_ioctl(sd, cmd, hdrae);
-		else
-			ret = -EFAULT;
-		kfree(hdrae);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		ret = copy_from_user(&stream, up, sizeof(u32));
@@ -991,19 +988,13 @@ static int __sc202cs_start_stream(struct sc202cs *sc202cs)
 		if (ret)
 			return ret;
 
+		/* reg_list resets gain to default; force ctrl setup to re-apply */
+		sc202cs->old_gain = 0;
+
 		/* In case these controls are set before streaming */
 		ret = __v4l2_ctrl_handler_setup(&sc202cs->ctrl_handler);
 		if (ret)
 			return ret;
-		if (sc202cs->has_init_exp && sc202cs->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc202cs_ioctl(&sc202cs->subdev, PREISP_CMD_SET_HDRAE_EXP,
-					    &sc202cs->init_hdrae_exp);
-			if (ret) {
-				dev_err(&sc202cs->client->dev,
-					"init exp fail in hdr mode\n");
-				return ret;
-			}
-		}
 	}
 
 	return sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
@@ -1014,11 +1005,17 @@ static int __sc202cs_stop_stream(struct sc202cs *sc202cs)
 {
 	int ret = 0;
 
-	sc202cs->has_init_exp = false;
-	if (sc202cs->is_thunderboot) {
-		sc202cs->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc202cs->is_tb_ref_held) {
+		sc202cs->is_tb_ref_held = false;
 		pm_runtime_put(&sc202cs->client->dev);
 	}
+	if (sc202cs->is_thunderboot)
+		sc202cs->is_first_streamoff = true;
 
 	ret |= sc202cs_write_reg(sc202cs->client, SC202CS_REG_CTRL_MODE,
 				 SC202CS_REG_VALUE_08BIT, SC202CS_MODE_SW_STANDBY);
@@ -1044,13 +1041,35 @@ static int sc202cs_s_stream(struct v4l2_subdev *sd, int on)
 		goto unlock_and_return;
 
 	if (on) {
-		if (sc202cs->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
+		if (sc202cs->is_thunderboot &&
+		    rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc202cs->is_thunderboot = false;
-			__sc202cs_power_on(sc202cs);
+			ret = __sc202cs_power_on(sc202cs);
+			if (ret) {
+				sc202cs->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc202cs->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc202cs->is_thunderboot_ng) {
+				sc202cs->is_thunderboot_ng = false;
+				sc202cs->is_thunderboot = true;
+				clk_disable_unprepare(sc202cs->xvclk);
+				if (sc202cs->is_regulators_enabled) {
+					regulator_bulk_disable(SC202CS_NUM_SUPPLIES,
+							       sc202cs->supplies);
+					sc202cs->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 
@@ -1096,7 +1115,7 @@ static int sc202cs_s_power(struct v4l2_subdev *sd, int on)
 			ret = sc202cs_write_array(sc202cs->client, sc202cs_global_regs);
 			if (ret) {
 				v4l2_err(sd, "could not set init registers\n");
-				pm_runtime_put_noidle(&client->dev);
+				pm_runtime_put(&client->dev);
 				goto unlock_and_return;
 			}
 		}
@@ -1156,6 +1175,7 @@ static int __sc202cs_power_on(struct sc202cs *sc202cs)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc202cs->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc202cs->reset_gpio))
 		gpiod_set_value_cansleep(sc202cs->reset_gpio, 1);
@@ -1172,7 +1192,7 @@ static int __sc202cs_power_on(struct sc202cs *sc202cs)
 		usleep_range(12000, 16000);
 
 	/* 8192 cycles prior to first SCCB transaction */
-	delay_us = sc202cs_cal_delay(8192);  //about 4ms delay
+	delay_us = sc202cs_cal_delay(8192); /* about 4ms delay */
 	usleep_range(delay_us, delay_us * 2);
 
 	return 0;
@@ -1189,6 +1209,11 @@ static void __sc202cs_power_off(struct sc202cs *sc202cs)
 	struct device *dev = &sc202cs->client->dev;
 
 	clk_disable_unprepare(sc202cs->xvclk);
+	if (sc202cs->is_thunderboot_ng) {
+		sc202cs->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc202cs->xvclk);
+	}
 	if (sc202cs->is_thunderboot) {
 		if (sc202cs->is_first_streamoff) {
 			sc202cs->is_thunderboot = false;
@@ -1199,7 +1224,6 @@ static void __sc202cs_power_off(struct sc202cs *sc202cs)
 	}
 	if (!IS_ERR(sc202cs->pwdn_gpio))
 		gpiod_set_value_cansleep(sc202cs->pwdn_gpio, 0);
-	clk_disable_unprepare(sc202cs->xvclk);
 	if (!IS_ERR(sc202cs->reset_gpio))
 		gpiod_set_value_cansleep(sc202cs->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc202cs->pins_sleep)) {
@@ -1208,7 +1232,10 @@ static void __sc202cs_power_off(struct sc202cs *sc202cs)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC202CS_NUM_SUPPLIES, sc202cs->supplies);
+	if (sc202cs->is_regulators_enabled) {
+		regulator_bulk_disable(SC202CS_NUM_SUPPLIES, sc202cs->supplies);
+		sc202cs->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
@@ -1228,8 +1255,11 @@ static int __maybe_unused sc202cs_resume(struct device *dev)
 	usleep_range(4000, 5000);
 	cam_sw_write_array(sc202cs->cam_sw_inf);
 
-	if (__v4l2_ctrl_handler_setup(&sc202cs->ctrl_handler))
-		dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
+	/* reg array rewrite resets gain; force ctrl setup to re-apply */
+	sc202cs->old_gain = 0;
+
+	if (v4l2_ctrl_handler_setup(&sc202cs->ctrl_handler))
+		dev_err(dev, "v4l2_ctrl_handler_setup fail!");
 
 	return 0;
 }
@@ -1472,9 +1502,10 @@ static int sc202cs_initialize_controls(struct sc202cs *sc202cs)
 	sc202cs->link_freq = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
 			     ARRAY_SIZE(link_freq_menu_items) - 1, 0,
 			     link_freq_menu_items);
-	if (sc202cs->link_freq)
+	if (sc202cs->link_freq) {
 		sc202cs->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	__v4l2_ctrl_s_ctrl(sc202cs->link_freq, mode->mipi_freq_idx);
+		__v4l2_ctrl_s_ctrl(sc202cs->link_freq, mode->mipi_freq_idx);
+	}
 
 	sc202cs->pixel_rate = v4l2_ctrl_new_std(handler, NULL,
 						V4L2_CID_PIXEL_RATE, 0,
@@ -1522,7 +1553,6 @@ static int sc202cs_initialize_controls(struct sc202cs *sc202cs)
 	}
 
 	sc202cs->subdev.ctrl_handler = handler;
-	sc202cs->has_init_exp = false;
 	sc202cs->is_standby = false;
 
 	return 0;
@@ -1547,12 +1577,17 @@ static int sc202cs_check_sensor_id(struct sc202cs *sc202cs,
 
 	ret = sc202cs_read_reg(client, SC202CS_REG_CHIP_ID,
 			       SC202CS_REG_VALUE_16BIT, &id);
+	if (ret) {
+		dev_err(dev, "read chip id failed: %d\n", ret);
+		return ret;
+	}
 	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%04x), ret(%d)\n", id, ret);
+		dev_err(dev, "Unexpected sensor id(0x%04x), expected 0x%04x\n",
+			id, CHIP_ID);
 		return -ENODEV;
 	}
 
-	dev_info(dev, "Detected SC202CS CHIP ID = (0x%04x) sensor\n", CHIP_ID);
+	dev_info(dev, "Detected SC202CS CHIP ID = (0x%04x) sensor\n", id);
 
 	return 0;
 }
@@ -1623,7 +1658,7 @@ static int sc202cs_probe(struct i2c_client *client,
 	char facing[2];
 	int ret;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -1746,10 +1781,17 @@ static int sc202cs_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc202cs->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc202cs->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_warn(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+		} else {
+			sc202cs->is_tb_ref_held = true;
+		}
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
@@ -1780,6 +1822,13 @@ static int sc202cs_remove(struct i2c_client *client)
 	mutex_destroy(&sc202cs->mutex);
 
 	cam_sw_deinit(sc202cs->cam_sw_inf);
+
+	if (sc202cs->is_tb_ref_held) {
+		sc202cs->is_tb_ref_held = false;
+		/* Allow __sc202cs_power_off() to run the full teardown. */
+		sc202cs->is_thunderboot = false;
+		pm_runtime_put(&client->dev);
+	}
 
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
