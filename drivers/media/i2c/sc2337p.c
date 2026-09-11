@@ -9,7 +9,6 @@
  * V0.0X01.0X03 add support sync mode
  */
 
-// #define DEBUG
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -18,11 +17,9 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
-#include <linux/rk-preisp.h>
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
@@ -33,21 +30,29 @@
 
 #define DRIVER_VERSION KERNEL_VERSION(0, 0x01, 0x03)
 
-#define ENABLE_SHARE_IO 1
-
-#ifndef V4L2_CID_DIGITAL_GAIN
-#define V4L2_CID_DIGITAL_GAIN V4L2_CID_GAIN
-#endif
+/*
+ * Optional shared pwdn/reset GPIOs with refcounting for multi-sensor
+ * modules that share the same lines. Disabled by default; set to 1 when
+ * a customer product needs it.
+ */
+#define ENABLE_SHARE_IO 0
 
 #define SC2337P_LANES 2
 #define SC2337P_BITS_PER_SAMPLE 10
-#define SC2337P_LINK_FREQ_405 185625000 //202500000
+#define SC2337P_LINK_FREQ_405 202500000
 
 #define PIXEL_RATE_WITH_405M_10BIT                                             \
 	(SC2337P_LINK_FREQ_405 * 2 * SC2337P_LANES / SC2337P_BITS_PER_SAMPLE)
 
 #define CHIP_ID 0x9b3a
 #define SC2337P_REG_CHIP_ID 0x3107
+
+/*
+ * According to sensor FAE: the chip id can only be read out after the
+ * sensor has been put into streaming, 0x301a must be preset to 0xf8
+ * before streaming on.
+ */
+#define SC2337P_REG_ID_SETUP 0x301a
 
 #define SC2337P_REG_CTRL_MODE 0x0100
 #define SC2337P_MODE_SW_STANDBY 0x0
@@ -64,7 +69,7 @@
 #define SC2337P_REG_DIG_FINE_GAIN 0x3e07
 #define SC2337P_REG_ANA_GAIN 0x3e09
 #define SC2337P_GAIN_MIN 0x0020
-#define SC2337P_GAIN_MAX (4096) //32*4*32
+#define SC2337P_GAIN_MAX (4096) /* 32 * 4 * 32 */
 #define SC2337P_GAIN_STEP 1
 #define SC2337P_GAIN_DEFAULT 0x80
 
@@ -145,7 +150,6 @@ struct sc2337p {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *anal_gain;
-	struct v4l2_ctrl *digi_gain;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *pixel_rate;
@@ -159,11 +163,11 @@ struct sc2337p {
 	const char *module_facing;
 	const char *module_name;
 	const char *len_name;
-	u32 cur_vts;
-	bool has_init_exp;
 	bool is_thunderboot;
+	bool is_thunderboot_ng;
+	bool is_tb_ref_held;
+	bool is_regulators_enabled;
 	bool is_first_streamoff;
-	struct preisp_hdrae_exp_s init_hdrae_exp;
 	enum rkmodule_sync_mode	sync_mode;
 	bool enable_light_ctl;
 	struct rk_light_param light_param;
@@ -178,17 +182,43 @@ static struct gpio_desc *share_reset_gpio;
 static DEFINE_MUTEX(share_io_mutex);
 static u32 share_pwdn_refcnt;
 static u32 share_reset_refcnt;
+static u32 share_io_users;
+
+/*
+ * Drop the caller's share_io_users reference; when the last user is gone,
+ * release the shared GPIO descriptors (obtained with non-devm gpiod_get)
+ * and reset the state so that a later probe can take fresh ones.
+ */
+static void sc2337p_share_io_put(void)
+{
+	mutex_lock(&share_io_mutex);
+	if (share_io_users > 0)
+		share_io_users--;
+	if (share_io_users == 0) {
+		if (!IS_ERR_OR_NULL(share_reset_gpio)) {
+			gpiod_put(share_reset_gpio);
+			share_reset_gpio = NULL;
+		}
+		share_reset_refcnt = 0;
+		if (!IS_ERR_OR_NULL(share_pwdn_gpio)) {
+			gpiod_put(share_pwdn_gpio);
+			share_pwdn_gpio = NULL;
+		}
+		share_pwdn_refcnt = 0;
+	}
+	mutex_unlock(&share_io_mutex);
+}
 #endif
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  */
 static const struct regval sc2337p_global_regs[] = {
 	{ REG_NULL, 0x00 },
 };
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 405Mbps, 2lane
  */
@@ -322,37 +352,36 @@ static const struct regval sc2337p_linear_10_1920x1080_30fps_regs[] = {
 	{ 0x5afd, 0x3c },
 	{ 0x5afe, 0x30 },
 	{ 0x5aff, 0x28 },
-	{ 0x3028, 0x04 }, // PowerOn Delay(0.6 ms) Before Exposure
+	{ 0x3028, 0x04 }, /* Power on delay(0.6ms) before exposure */
 	{ 0x36e9, 0x20 },
 	{ 0x37f9, 0x27 },
-	//{0x0100,0x01},
 	{ REG_NULL, 0x00 },
 };
 
 /* sync mode regs */
-static __maybe_unused const struct regval sc2337p_interal_sync_master_start_regs[] = {
-	{0x300a, 0x24}, //sync as output PAD
+static __maybe_unused const struct regval sc2337p_internal_sync_master_start_regs[] = {
+	{0x300a, 0x24}, /* sync as output PAD */
 	{0x3032, 0xa0},
-	{0x3222, 0x00}, //master mode
+	{0x3222, 0x00}, /* master mode */
 	{0x3216, 0x00},
 	{0x3217, 0x04},
-	{0x3224, 0x92}, //fsync trigger
+	{0x3224, 0x92}, /* fsync trigger */
 	{REG_NULL, 0x00},
 };
 
-static __maybe_unused const struct regval sc2337p_interal_sync_master_stop_regs[] = {
+static __maybe_unused const struct regval sc2337p_internal_sync_master_stop_regs[] = {
 	{REG_NULL, 0x00},
 };
 
-static __maybe_unused const struct regval sc2337p_interal_sync_slaver_start_regs[] = {
-	{0x3222, 0x02}, //slave mode
+static __maybe_unused const struct regval sc2337p_internal_sync_slave_start_regs[] = {
+	{0x3222, 0x02}, /* slave mode */
 	{0x3230, 0x00},
-	{0x3231, 0x04}, //Rows Before Read
-	{0x3224, 0x92}, //fsync trigger
+	{0x3231, 0x04}, /* Rows Before Read */
+	{0x3224, 0x92}, /* fsync trigger */
 	{REG_NULL, 0x00},
 };
 
-static __maybe_unused const struct regval sc2337p_interal_sync_slaver_stop_regs[] = {
+static __maybe_unused const struct regval sc2337p_internal_sync_slave_stop_regs[] = {
 	{REG_NULL, 0x00},
 };
 
@@ -380,12 +409,13 @@ static const s64 link_freq_menu_items[] = {
 	SC2337P_LINK_FREQ_405,
 };
 
+/*
+ * Only a global color bar pattern is supported, toggled via BIT(3)
+ * of SC2337P_REG_TEST_PATTERN.
+ */
 static const char *const sc2337p_test_pattern_menu[] = {
 	"Disabled",
-	"Vertical Color Bar Type 1",
-	"Vertical Color Bar Type 2",
-	"Vertical Color Bar Type 3",
-	"Vertical Color Bar Type 4",
+	"Enabled",
 };
 
 static int sc2337p_read_reg(struct i2c_client *client, u16 reg,
@@ -503,7 +533,7 @@ static int sc2337p_set_gain_reg(struct sc2337p *sc2337p, u32 gain)
 		coarse_again = 0x0f;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 1000 / 16;
-		//open dgain begin  max digital gain 4X
+		/* open dgain begin, max digital gain 4X */
 	} else if (gain_factor < 1000 * 64) { /*32x ~ 64x gain*/
 		coarse_again = 0x1f;
 		coarse_dgain = 0x00;
@@ -614,9 +644,10 @@ static int sc2337p_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc2337p *sc2337p = to_sc2337p(sd);
-	const struct sc2337p_mode *mode = sc2337p->cur_mode;
+	const struct sc2337p_mode *mode;
 
 	mutex_lock(&sc2337p->mutex);
+	mode = sc2337p->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -678,6 +709,9 @@ static int sc2337p_enable_test_pattern(struct sc2337p *sc2337p, u32 pattern)
 
 	ret = sc2337p_read_reg(sc2337p->client, SC2337P_REG_TEST_PATTERN,
 			       SC2337P_REG_VALUE_08BIT, &val);
+	if (ret)
+		return ret;
+
 	if (pattern)
 		val |= SC2337P_TEST_PATTERN_BIT_MASK;
 	else
@@ -753,8 +787,11 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc2337p->cur_mode->hdr_mode)
+		mutex_lock(&sc2337p->mutex);
+		if (hdr->hdr_mode == sc2337p->cur_mode->hdr_mode) {
+			mutex_unlock(&sc2337p->mutex);
 			return 0;
+		}
 		w = sc2337p->cur_mode->width;
 		h = sc2337p->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc2337p->cur_mode->max_fps.denominator,
@@ -792,8 +829,7 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 				SC2337P_VTS_MAX - sc2337p->cur_mode->height, 1,
 				h);
 		}
-		break;
-	case PREISP_CMD_SET_HDRAE_EXP:
+		mutex_unlock(&sc2337p->mutex);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 
@@ -802,15 +838,21 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			 sc2337p->streaming ? "on" : "off",
 			 stream ? "on" : "off");
 
-		// maybe miss stream off, lead to no stream when exit aov
+		mutex_lock(&sc2337p->mutex);
+		/*
+		 * Maybe stream off is missed, which leads to no stream
+		 * when exiting AOV.
+		 */
 		if (stream == sc2337p->streaming)
-			break;
+			goto quick_stream_unlock;
 
-		sc2337p->streaming = stream;
 		if (sc2337p->enable_light_ctl) {
 			sc2337p->light_param.light_enable = stream;
-			light_ctl_write(sc2337p->module_index, &sc2337p->light_param);
-			// usleep_range(1000, 2000);
+			ret = light_ctl_write(sc2337p->module_index,
+					      &sc2337p->light_param);
+			if (ret)
+				dev_err(&sc2337p->client->dev,
+					"light ctl write failed(%ld)\n", ret);
 		}
 
 		if (stream) {
@@ -822,25 +864,47 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 					usleep_range(4000, 5000);
 				}
 				++share_pwdn_refcnt;
-				dev_info(&sc2337p->client->dev, "stream on, pwdn ref cnt %d\n",
+				dev_info(&sc2337p->client->dev,
+					 "stream on, pwdn ref cnt %d\n",
 					 share_pwdn_refcnt);
 				mutex_unlock(&share_io_mutex);
 			}
 #else
-			gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 1);
+			if (!IS_ERR(sc2337p->pwdn_gpio))
+				gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 1);
 #endif
 			sc2337p->is_standby = false;
-			if (__v4l2_ctrl_handler_setup(&sc2337p->ctrl_handler))
-				dev_err(&sc2337p->client->dev, "__v4l2_ctrl_handler_setup fail!");
-			sc2337p_write_reg(sc2337p->client,
-					  SC2337P_REG_CTRL_MODE,
-					  SC2337P_REG_VALUE_08BIT,
-					  SC2337P_MODE_STREAMING);
+			/*
+			 * Use the unlocked variant: the control handler lock
+			 * is sc2337p->mutex itself, which is held here.
+			 * streaming is only reported once the sensor really
+			 * starts streaming.
+			 */
+			ret = __v4l2_ctrl_handler_setup(&sc2337p->ctrl_handler);
+			if (ret) {
+				dev_err(&sc2337p->client->dev,
+					"__v4l2_ctrl_handler_setup fail(%ld)\n",
+					ret);
+				goto quick_stream_on_fail;
+			}
+			ret = sc2337p_write_reg(sc2337p->client,
+						SC2337P_REG_CTRL_MODE,
+						SC2337P_REG_VALUE_08BIT,
+						SC2337P_MODE_STREAMING);
+			if (ret)
+				goto quick_stream_on_fail;
+			sc2337p->streaming = stream;
 		} else {
-			sc2337p_write_reg(sc2337p->client,
-					  SC2337P_REG_CTRL_MODE,
-					  SC2337P_REG_VALUE_08BIT,
-					  SC2337P_MODE_SW_STANDBY);
+			ret = sc2337p_write_reg(sc2337p->client,
+						SC2337P_REG_CTRL_MODE,
+						SC2337P_REG_VALUE_08BIT,
+						SC2337P_MODE_SW_STANDBY);
+			if (ret) {
+				dev_err(&sc2337p->client->dev,
+					"quick stream standby write fail(%ld)\n",
+					ret);
+				goto quick_stream_unlock;
+			}
 			sc2337p->is_standby = true;
 #if ENABLE_SHARE_IO
 			if (!IS_ERR(share_pwdn_gpio)) {
@@ -850,14 +914,37 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 					if (share_pwdn_refcnt == 0)
 						gpiod_set_value_cansleep(share_pwdn_gpio, 0);
 				}
-				dev_info(&sc2337p->client->dev, "stream off, pwdn ref cnt %d\n",
+				dev_info(&sc2337p->client->dev,
+					 "stream off, pwdn ref cnt %d\n",
 					 share_pwdn_refcnt);
 				mutex_unlock(&share_io_mutex);
 			}
 #else
+			if (!IS_ERR(sc2337p->pwdn_gpio))
+				gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 0);
+#endif
+			sc2337p->streaming = stream;
+		}
+		goto quick_stream_unlock;
+
+quick_stream_on_fail:
+		sc2337p->is_standby = true;
+#if ENABLE_SHARE_IO
+		if (!IS_ERR_OR_NULL(share_pwdn_gpio)) {
+			mutex_lock(&share_io_mutex);
+			if (share_pwdn_refcnt > 0) {
+				--share_pwdn_refcnt;
+				if (share_pwdn_refcnt == 0)
+					gpiod_set_value_cansleep(share_pwdn_gpio, 0);
+			}
+			mutex_unlock(&share_io_mutex);
+		}
+#else
+		if (!IS_ERR(sc2337p->pwdn_gpio))
 			gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 0);
 #endif
-		}
+quick_stream_unlock:
+		mutex_unlock(&sc2337p->mutex);
 		break;
 	case RKMODULE_GET_SYNC_MODE:
 		sync_mode = (u32 *)arg;
@@ -883,7 +970,6 @@ static long sc2337p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		} else {
 			sc2337p->enable_light_ctl = false;
 		}
-		// ret = light_ctl_write(sc2337p->module_index, light_param);
 		break;
 	default:
 		ret = -ENOIOCTLCMD;
@@ -900,7 +986,6 @@ static long sc2337p_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
 	struct rkmodule_hdr_cfg *hdr;
-	struct preisp_hdrae_exp_s *hdrae;
 	struct rk_light_param *light_param;
 	long ret;
 	u32 stream = 0;
@@ -948,20 +1033,6 @@ static long sc2337p_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 		else
 			ret = -EFAULT;
 		kfree(hdr);
-		break;
-	case PREISP_CMD_SET_HDRAE_EXP:
-		hdrae = kzalloc(sizeof(*hdrae), GFP_KERNEL);
-		if (!hdrae) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		ret = copy_from_user(hdrae, up, sizeof(*hdrae));
-		if (!ret)
-			ret = sc2337p_ioctl(sd, cmd, hdrae);
-		else
-			ret = -EFAULT;
-		kfree(hdrae);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		ret = copy_from_user(&stream, up, sizeof(u32));
@@ -1011,6 +1082,7 @@ static int __sc2337p_start_stream(struct sc2337p *sc2337p)
 {
 	int ret = 0;
 
+	sc2337p->is_standby = false;
 	if (!sc2337p->is_thunderboot) {
 		ret = sc2337p_write_array(sc2337p->client,
 					  sc2337p->cur_mode->reg_list);
@@ -1020,28 +1092,17 @@ static int __sc2337p_start_stream(struct sc2337p *sc2337p)
 		ret = __v4l2_ctrl_handler_setup(&sc2337p->ctrl_handler);
 		if (ret)
 			return ret;
-		if (sc2337p->has_init_exp &&
-		    sc2337p->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc2337p_ioctl(&sc2337p->subdev,
-					    PREISP_CMD_SET_HDRAE_EXP,
-					    &sc2337p->init_hdrae_exp);
-			if (ret) {
-				dev_err(&sc2337p->client->dev,
-					"init exp fail in hdr mode\n");
-				return ret;
-			}
-		}
 
 		if (sc2337p->sync_mode == INTERNAL_MASTER_MODE ||
 		    sc2337p->sync_mode == SOFT_SYNC_MODE) {
 			ret |= sc2337p_write_array(sc2337p->client,
-						   sc2337p_interal_sync_master_start_regs);
+						   sc2337p_internal_sync_master_start_regs);
 		} else if (sc2337p->sync_mode == EXTERNAL_MASTER_MODE) {
 			ret |= sc2337p_write_array(sc2337p->client,
-						   sc2337p_interal_sync_slaver_start_regs);
+						   sc2337p_internal_sync_slave_start_regs);
 		} else if (sc2337p->sync_mode == SLAVE_MODE) {
 			ret |= sc2337p_write_array(sc2337p->client,
-						   sc2337p_interal_sync_slaver_start_regs);
+						   sc2337p_internal_sync_slave_start_regs);
 		}
 		if (ret) {
 			dev_err(&sc2337p->client->dev,
@@ -1059,11 +1120,17 @@ static int __sc2337p_start_stream(struct sc2337p *sc2337p)
 
 static int __sc2337p_stop_stream(struct sc2337p *sc2337p)
 {
-	sc2337p->has_init_exp = false;
-	if (sc2337p->is_thunderboot) {
-		sc2337p->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc2337p->is_tb_ref_held) {
+		sc2337p->is_tb_ref_held = false;
 		pm_runtime_put(&sc2337p->client->dev);
 	}
+	if (sc2337p->is_thunderboot)
+		sc2337p->is_first_streamoff = true;
 	sc2337p->enable_light_ctl = false;
 	return sc2337p_write_reg(sc2337p->client, SC2337P_REG_CTRL_MODE,
 				 SC2337P_REG_VALUE_08BIT,
@@ -1071,6 +1138,47 @@ static int __sc2337p_stop_stream(struct sc2337p *sc2337p)
 }
 
 static int __sc2337p_power_on(struct sc2337p *sc2337p);
+static void __sc2337p_power_off(struct sc2337p *sc2337p);
+
+/*
+ * Undo NG manual power_on only. Probe still holds one xvclk enable via
+ * runtime PM; do not run the full power_off path.
+ */
+static void __sc2337p_undo_thunderboot_ng(struct sc2337p *sc2337p)
+{
+	if (!sc2337p->is_thunderboot_ng)
+		return;
+
+	sc2337p->is_thunderboot_ng = false;
+	sc2337p->is_thunderboot = true;
+	clk_disable_unprepare(sc2337p->xvclk);
+#if ENABLE_SHARE_IO
+	if (!IS_ERR_OR_NULL(share_pwdn_gpio)) {
+		mutex_lock(&share_io_mutex);
+		if (share_pwdn_refcnt > 0 && --share_pwdn_refcnt == 0)
+			gpiod_set_value_cansleep(share_pwdn_gpio, 0);
+		mutex_unlock(&share_io_mutex);
+	}
+	if (!IS_ERR_OR_NULL(share_reset_gpio)) {
+		mutex_lock(&share_io_mutex);
+		if (share_reset_refcnt > 0 && --share_reset_refcnt == 0)
+			gpiod_set_value_cansleep(share_reset_gpio, 0);
+		mutex_unlock(&share_io_mutex);
+	}
+#else
+	if (!IS_ERR(sc2337p->pwdn_gpio))
+		gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 0);
+	if (!IS_ERR(sc2337p->reset_gpio))
+		gpiod_set_value_cansleep(sc2337p->reset_gpio, 0);
+#endif
+	if (!IS_ERR_OR_NULL(sc2337p->pins_sleep))
+		pinctrl_select_state(sc2337p->pinctrl, sc2337p->pins_sleep);
+	if (sc2337p->is_regulators_enabled) {
+		regulator_bulk_disable(SC2337P_NUM_SUPPLIES, sc2337p->supplies);
+		sc2337p->is_regulators_enabled = false;
+	}
+}
+
 static int sc2337p_s_stream(struct v4l2_subdev *sd, int on)
 {
 	struct sc2337p *sc2337p = to_sc2337p(sd);
@@ -1085,11 +1193,22 @@ static int sc2337p_s_stream(struct v4l2_subdev *sd, int on)
 		if (sc2337p->is_thunderboot &&
 		    rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc2337p->is_thunderboot = false;
-			__sc2337p_power_on(sc2337p);
+			ret = __sc2337p_power_on(sc2337p);
+			if (ret) {
+				sc2337p->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock and
+			 * regulator enables are compensated at power off.
+			 */
+			sc2337p->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			__sc2337p_undo_thunderboot_ng(sc2337p);
 			goto unlock_and_return;
 		}
 		ret = __sc2337p_start_stream(sc2337p);
@@ -1171,10 +1290,10 @@ static int __sc2337p_power_on(struct sc2337p *sc2337p)
 	}
 	ret = clk_set_rate(sc2337p->xvclk, sc2337p->cur_mode->xvclk_freq);
 	if (ret < 0)
-		dev_warn(dev, "Failed to set xvclk rate (%dHz)\n",
+		dev_warn(dev, "Failed to set xvclk rate (%uHz)\n",
 			 sc2337p->cur_mode->xvclk_freq);
 	if (clk_get_rate(sc2337p->xvclk) != sc2337p->cur_mode->xvclk_freq)
-		dev_warn(dev, "xvclk mismatched, modes are based on %dHz\n",
+		dev_warn(dev, "xvclk mismatched, modes are based on %uHz\n",
 			 sc2337p->cur_mode->xvclk_freq);
 	ret = clk_prepare_enable(sc2337p->xvclk);
 	if (ret < 0) {
@@ -1184,13 +1303,12 @@ static int __sc2337p_power_on(struct sc2337p *sc2337p)
 
 	if (sc2337p->is_thunderboot)
 		return 0;
+
 #if ENABLE_SHARE_IO
 	mutex_lock(&share_io_mutex);
 	if (!IS_ERR(share_reset_gpio)) {
-		if (share_reset_refcnt == 0) {
-			if (!IS_ERR(sc2337p->reset_gpio))
-				gpiod_set_value_cansleep(sc2337p->reset_gpio, 0);
-		}
+		if (share_reset_refcnt == 0)
+			gpiod_set_value_cansleep(share_reset_gpio, 0);
 	}
 	ret = regulator_bulk_enable(SC2337P_NUM_SUPPLIES, sc2337p->supplies);
 	if (ret < 0) {
@@ -1203,39 +1321,50 @@ static int __sc2337p_power_on(struct sc2337p *sc2337p)
 		if (share_reset_refcnt == 0)
 			gpiod_set_value_cansleep(share_reset_gpio, 1);
 		++share_reset_refcnt;
-		dev_info(dev, "power on, reset ref cnt %d\n", share_reset_refcnt);
+		dev_info(dev, "power on, reset ref cnt %d\n",
+			 share_reset_refcnt);
 	}
 	if (!IS_ERR(share_pwdn_gpio)) {
 		if (share_pwdn_refcnt == 0)
 			gpiod_set_value_cansleep(share_pwdn_gpio, 1);
 		++share_pwdn_refcnt;
-		dev_info(dev, "power on, pwdn ref cnt %d\n", share_pwdn_refcnt);
+		dev_info(dev, "power on, pwdn ref cnt %d\n",
+			 share_pwdn_refcnt);
 	}
 	mutex_unlock(&share_io_mutex);
+
+	if (!IS_ERR(share_reset_gpio))
+		usleep_range(6000, 8000);
+	else
+		usleep_range(12000, 16000);
 #else
 	if (!IS_ERR(sc2337p->reset_gpio))
 		gpiod_set_value_cansleep(sc2337p->reset_gpio, 0);
+
 	ret = regulator_bulk_enable(SC2337P_NUM_SUPPLIES, sc2337p->supplies);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
-	usleep_range(500, 1000);
+
 	if (!IS_ERR(sc2337p->reset_gpio))
 		gpiod_set_value_cansleep(sc2337p->reset_gpio, 1);
+
+	usleep_range(500, 1000);
 	if (!IS_ERR(sc2337p->pwdn_gpio))
 		gpiod_set_value_cansleep(sc2337p->pwdn_gpio, 1);
-#endif
 
 	if (!IS_ERR(sc2337p->reset_gpio))
 		usleep_range(6000, 8000);
 	else
 		usleep_range(12000, 16000);
+#endif
 
 	/* 8192 cycles prior to first SCCB transaction */
 	delay_us = sc2337p_cal_delay(8192, sc2337p);
 	usleep_range(delay_us, delay_us * 2);
 
+	sc2337p->is_regulators_enabled = true;
 	return 0;
 
 disable_clk:
@@ -1250,6 +1379,11 @@ static void __sc2337p_power_off(struct sc2337p *sc2337p)
 	struct device *dev = &sc2337p->client->dev;
 
 	clk_disable_unprepare(sc2337p->xvclk);
+	if (sc2337p->is_thunderboot_ng) {
+		sc2337p->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc2337p->xvclk);
+	}
 	if (sc2337p->is_thunderboot) {
 		if (sc2337p->is_first_streamoff) {
 			sc2337p->is_thunderboot = false;
@@ -1267,7 +1401,8 @@ static void __sc2337p_power_off(struct sc2337p *sc2337p)
 			if (share_pwdn_refcnt == 0)
 				gpiod_set_value_cansleep(share_pwdn_gpio, 0);
 		}
-		dev_info(dev, "power off, pwdn ref cnt %d\n", share_pwdn_refcnt);
+		dev_info(dev, "power off, pwdn ref cnt %d\n",
+			 share_pwdn_refcnt);
 		mutex_unlock(&share_io_mutex);
 	}
 	if (!IS_ERR(share_reset_gpio)) {
@@ -1277,7 +1412,8 @@ static void __sc2337p_power_off(struct sc2337p *sc2337p)
 			if (share_reset_refcnt == 0)
 				gpiod_set_value_cansleep(share_reset_gpio, 0);
 		}
-		dev_info(dev, "power off, reset ref cnt %d\n", share_reset_refcnt);
+		dev_info(dev, "power off, reset ref cnt %d\n",
+			 share_reset_refcnt);
 		mutex_unlock(&share_io_mutex);
 	}
 #else
@@ -1293,7 +1429,10 @@ static void __sc2337p_power_off(struct sc2337p *sc2337p)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC2337P_NUM_SUPPLIES, sc2337p->supplies);
+	if (sc2337p->is_regulators_enabled) {
+		regulator_bulk_disable(SC2337P_NUM_SUPPLIES, sc2337p->supplies);
+		sc2337p->is_regulators_enabled = false;
+	}
 }
 
 static int sc2337p_runtime_resume(struct device *dev)
@@ -1417,7 +1556,8 @@ static int sc2337p_set_ctrl(struct v4l2_ctrl *ctrl)
 		dev_dbg(&client->dev, "%s: is_standby = true, will return\n", __func__);
 		return 0;
 	}
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	ret = pm_runtime_get_if_in_use(&client->dev);
+	if (ret <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1453,7 +1593,6 @@ static int sc2337p_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret |= sc2337p_write_reg(sc2337p->client, SC2337P_REG_VTS_L,
 					 SC2337P_REG_VALUE_08BIT,
 					 (ctrl->val + sc2337p->cur_mode->height) & 0xff);
-		sc2337p->cur_vts = ctrl->val + sc2337p->cur_mode->height;
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = sc2337p_enable_test_pattern(sc2337p, ctrl->val);
@@ -1521,8 +1660,6 @@ static int sc2337p_initialize_controls(struct sc2337p *sc2337p)
 				  PIXEL_RATE_WITH_405M_10BIT, 1,
 				  dst_pixel_rate);
 
-	__v4l2_ctrl_s_ctrl(sc2337p->link_freq, dst_link_freq);
-
 	h_blank = mode->hts_def - mode->width;
 	sc2337p->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
 					    h_blank, h_blank, 1, h_blank);
@@ -1559,7 +1696,7 @@ static int sc2337p_initialize_controls(struct sc2337p *sc2337p)
 	}
 
 	sc2337p->subdev.ctrl_handler = handler;
-	sc2337p->has_init_exp = false;
+	__v4l2_ctrl_s_ctrl(sc2337p->link_freq, dst_link_freq);
 	sc2337p->is_standby = false;
 
 	return 0;
@@ -1583,24 +1720,39 @@ static int sc2337p_check_sensor_id(struct sc2337p *sc2337p,
 		return 0;
 	}
 
-	// according to sensor FAE: need to start stream before read id of sc2337p sensor.
-	sc2337p_write_reg(sc2337p->client, 0x301A, SC2337P_REG_VALUE_08BIT,
-			  0xF8);
-	sc2337p_write_reg(sc2337p->client, SC2337P_REG_CTRL_MODE,
-			  SC2337P_REG_VALUE_08BIT, SC2337P_MODE_STREAMING);
+	/* According to sensor FAE: need to start stream before read id */
+	ret = sc2337p_write_reg(sc2337p->client, SC2337P_REG_ID_SETUP,
+				SC2337P_REG_VALUE_08BIT, 0xF8);
+	if (ret)
+		return ret;
+	ret = sc2337p_write_reg(sc2337p->client, SC2337P_REG_CTRL_MODE,
+				SC2337P_REG_VALUE_08BIT,
+				SC2337P_MODE_STREAMING);
+	if (ret)
+		goto err_standby;
 	usleep_range(5000, 6000);
 	ret = sc2337p_read_reg(client, SC2337P_REG_CHIP_ID,
 			       SC2337P_REG_VALUE_16BIT, &id);
-	sc2337p_write_reg(sc2337p->client, SC2337P_REG_CTRL_MODE,
-			  SC2337P_REG_VALUE_08BIT, SC2337P_MODE_SW_STANDBY);
+	if (ret) {
+		dev_err(dev, "Failed to read sensor id, ret(%d)\n", ret);
+		goto err_standby;
+	}
 	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
-		return -ENODEV;
+		dev_err(dev, "Unexpected sensor id(%06x)\n", id);
+		ret = -ENODEV;
+		goto err_standby;
 	}
 
-	dev_info(dev, "Detected OV%06x sensor\n", CHIP_ID);
+	dev_info(dev, "Detected SC%06x sensor\n", id);
+	ret = 0;
 
-	return 0;
+err_standby:
+	/* Best-effort return to standby after the ID-read stream on. */
+	if (sc2337p_write_reg(sc2337p->client, SC2337P_REG_CTRL_MODE,
+			      SC2337P_REG_VALUE_08BIT,
+			      SC2337P_MODE_SW_STANDBY) && !ret)
+		dev_warn(dev, "Write SW_STANDBY failed\n");
+	return ret;
 }
 
 static int sc2337p_configure_regulators(struct sc2337p *sc2337p)
@@ -1623,10 +1775,9 @@ static int sc2337p_probe(struct i2c_client *client,
 	struct v4l2_subdev *sd;
 	char facing[2];
 	int ret;
-	int i, hdr_mode = 0;
 	const char *sync_mode_name = NULL;
 
-	dev_info(dev, "driver sc2337p version: %02x.%02x.%02x",
+	dev_info(dev, "driver sc2337p version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16, (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
 
@@ -1651,36 +1802,29 @@ static int sc2337p_probe(struct i2c_client *client,
 				      &sync_mode_name);
 	if (ret) {
 		sc2337p->sync_mode = NO_SYNC_MODE;
-		dev_err(dev, "could not get sync mode!\n");
+		dev_dbg(dev, "could not get sync mode, using NO_SYNC_MODE\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_EXTERNAL_MASTER_MODE) == 0) {
+		sc2337p->sync_mode = EXTERNAL_MASTER_MODE;
+		dev_info(dev, "sync_mode = [EXTERNAL_MASTER_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_INTERNAL_MASTER_MODE) == 0) {
+		sc2337p->sync_mode = INTERNAL_MASTER_MODE;
+		dev_info(dev, "sync_mode = [INTERNAL_MASTER_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_SLAVE_MODE) == 0) {
+		sc2337p->sync_mode = SLAVE_MODE;
+		dev_info(dev, "sync_mode = [SLAVE_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_SOFT_SYNC_MODE) == 0) {
+		sc2337p->sync_mode = SOFT_SYNC_MODE;
+		dev_info(dev, "sync_mode = [SOFT_SYNC_MODE]\n");
 	} else {
-		if (strcmp(sync_mode_name, RKMODULE_EXTERNAL_MASTER_MODE) == 0) {
-			sc2337p->sync_mode = EXTERNAL_MASTER_MODE;
-			dev_info(dev, "sync_mode = [EXTERNAL_MASTER_MODE]\n");
-		} else if (strcmp(sync_mode_name, RKMODULE_INTERNAL_MASTER_MODE) == 0) {
-			sc2337p->sync_mode = INTERNAL_MASTER_MODE;
-			dev_info(dev, "sync_mode = [INTERNAL_MASTER_MODE]\n");
-		} else if (strcmp(sync_mode_name, RKMODULE_SLAVE_MODE) == 0) {
-			sc2337p->sync_mode = SLAVE_MODE;
-			dev_info(dev, "sync_mode = [SLAVE_MODE]\n");
-		} else if (strcmp(sync_mode_name, RKMODULE_SOFT_SYNC_MODE) == 0) {
-			sc2337p->sync_mode = SOFT_SYNC_MODE;
-			dev_info(dev, "sync_mode = [SOFT_SYNC_MODE]\n");
-		} else {
-			dev_info(dev, "sync_mode = [NO_SYNC_MODE]\n");
-		}
+		sc2337p->sync_mode = NO_SYNC_MODE;
+		dev_info(dev, "sync_mode = [NO_SYNC_MODE]\n");
 	}
+
 	sc2337p->is_thunderboot =
 		IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_THUNDER_BOOT_ISP);
 
 	sc2337p->client = client;
-	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-		if (hdr_mode == supported_modes[i].hdr_mode) {
-			sc2337p->cur_mode = &supported_modes[i];
-			break;
-		}
-	}
-	if (i == ARRAY_SIZE(supported_modes))
-		sc2337p->cur_mode = &supported_modes[0];
+	sc2337p->cur_mode = &supported_modes[0];
 
 	sc2337p->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc2337p->xvclk)) {
@@ -1688,43 +1832,64 @@ static int sc2337p_probe(struct i2c_client *client,
 		return -EINVAL;
 	}
 
-#if !ENABLE_SHARE_IO
-	sc2337p->reset_gpio = devm_gpiod_get(dev, "reset",
-					     sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
-	if (IS_ERR(sc2337p->reset_gpio))
-		dev_warn(dev, "Failed to get reset-gpios\n");
-	sc2337p->pwdn_gpio = devm_gpiod_get(dev, "pwdn",
-					    sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
-	if (IS_ERR(sc2337p->pwdn_gpio))
-		dev_warn(dev, "Failed to get pwdn-gpios\n");
-#else
+#if ENABLE_SHARE_IO
+	/*
+	 * Take the shared GPIOs with a plain (non-devm) gpiod_get() so that
+	 * their lifetime is not tied to whichever instance probed first.
+	 * Every instance registers itself as a share_io_users reference and
+	 * releases it again on remove/probe failure via sc2337p_share_io_put();
+	 * the descriptors are only put once the last user is gone.
+	 */
 	mutex_lock(&share_io_mutex);
 	if (IS_ERR_OR_NULL(share_reset_gpio)) {
-		share_reset_gpio = devm_gpiod_get(dev, "reset",
-						  sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
-		share_reset_refcnt = 0;
+		share_reset_gpio =
+			gpiod_get(dev, "reset",
+				  sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
+		if (!IS_ERR(share_reset_gpio))
+			share_reset_refcnt = 0;
 	}
 	if (IS_ERR(share_reset_gpio))
 		dev_warn(dev, "Failed to get share reset-gpios\n");
+
 	if (IS_ERR_OR_NULL(share_pwdn_gpio)) {
-		share_pwdn_gpio = devm_gpiod_get(dev, "pwdn",
-						 sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
-		share_pwdn_refcnt = 0;
+		share_pwdn_gpio =
+			gpiod_get(dev, "pwdn",
+				  sc2337p->is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
+		if (!IS_ERR(share_pwdn_gpio))
+			share_pwdn_refcnt = 0;
 	}
 	if (IS_ERR(share_pwdn_gpio))
 		dev_warn(dev, "Failed to get share pwdn-gpios\n");
+	share_io_users++;
 	mutex_unlock(&share_io_mutex);
+#else
+	if (sc2337p->is_thunderboot) {
+		sc2337p->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+		if (IS_ERR(sc2337p->reset_gpio))
+			dev_warn(dev, "Failed to get reset-gpios\n");
+		sc2337p->pwdn_gpio = devm_gpiod_get(dev, "pwdn", GPIOD_ASIS);
+		if (IS_ERR(sc2337p->pwdn_gpio))
+			dev_warn(dev, "Failed to get pwdn-gpios\n");
+	} else {
+		sc2337p->reset_gpio =
+			devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+		if (IS_ERR(sc2337p->reset_gpio))
+			dev_warn(dev, "Failed to get reset-gpios\n");
+		sc2337p->pwdn_gpio = devm_gpiod_get(dev, "pwdn", GPIOD_OUT_LOW);
+		if (IS_ERR(sc2337p->pwdn_gpio))
+			dev_warn(dev, "Failed to get pwdn-gpios\n");
+	}
 #endif
 
 	sc2337p->pinctrl = devm_pinctrl_get(dev);
 	if (!IS_ERR(sc2337p->pinctrl)) {
-		sc2337p->pins_default = pinctrl_lookup_state(sc2337p->pinctrl,
-					OF_CAMERA_PINCTRL_STATE_DEFAULT);
+		sc2337p->pins_default = pinctrl_lookup_state(
+			sc2337p->pinctrl, OF_CAMERA_PINCTRL_STATE_DEFAULT);
 		if (IS_ERR(sc2337p->pins_default))
 			dev_err(dev, "could not get default pinstate\n");
 
-		sc2337p->pins_sleep = pinctrl_lookup_state(sc2337p->pinctrl,
-				      OF_CAMERA_PINCTRL_STATE_SLEEP);
+		sc2337p->pins_sleep = pinctrl_lookup_state(
+			sc2337p->pinctrl, OF_CAMERA_PINCTRL_STATE_SLEEP);
 		if (IS_ERR(sc2337p->pins_sleep))
 			dev_err(dev, "could not get sleep pinstate\n");
 	} else {
@@ -1734,6 +1899,9 @@ static int sc2337p_probe(struct i2c_client *client,
 	ret = sc2337p_configure_regulators(sc2337p);
 	if (ret) {
 		dev_err(dev, "Failed to get power regulators\n");
+#if ENABLE_SHARE_IO
+		sc2337p_share_io_put();
+#endif
 		return ret;
 	}
 
@@ -1782,13 +1950,23 @@ static int sc2337p_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc2337p->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc2337p->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc2337p->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -1799,6 +1977,9 @@ err_free_handler:
 	v4l2_ctrl_handler_free(&sc2337p->ctrl_handler);
 err_destroy_mutex:
 	mutex_destroy(&sc2337p->mutex);
+#if ENABLE_SHARE_IO
+	sc2337p_share_io_put();
+#endif
 
 	return ret;
 }
@@ -1815,10 +1996,21 @@ static int sc2337p_remove(struct i2c_client *client)
 	v4l2_ctrl_handler_free(&sc2337p->ctrl_handler);
 	mutex_destroy(&sc2337p->mutex);
 
+	if (sc2337p->is_tb_ref_held) {
+		sc2337p->is_tb_ref_held = false;
+		/* Allow __sc2337p_power_off() to run the full teardown. */
+		sc2337p->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
+
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc2337p_power_off(sc2337p);
 	pm_runtime_set_suspended(&client->dev);
+
+#if ENABLE_SHARE_IO
+	sc2337p_share_io_put();
+#endif
 
 	return 0;
 }
