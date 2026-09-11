@@ -2,17 +2,17 @@
 /*
  * sc535hai driver
  *
- * Copyright (C) 2024 Rockchip Electronics Co., Ltd.
+ * Copyright (C) 2026 Rockchip Electronics Co., Ltd.
  *
  * V0.0X01.0X01 first version
  * V0.0X01.0X02 add support thunder boot
  * V0.0X01.0X03 add support sleep wake-up mode
  * V0.0X01.0X04 add support hw standby for aov
  * V0.0X01.0X05 add support 2/4lane linear & hdr2 settings
- * V0.0X01.0X05 fix exposure time error
+ * V0.0X01.0X06 fix exposure time error
+ * V0.0X01.0X07 fix hts_def, cur_vts and thunderboot NG PM
  */
 
-// #define DEBUG
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -22,7 +22,6 @@
 #include <linux/of_graph.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
@@ -38,23 +37,15 @@
 #include "cam-sleep-wakeup.h"
 #include "light_ctl.h"
 
-#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x05)
-
-#ifndef V4L2_CID_DIGITAL_GAIN
-#define V4L2_CID_DIGITAL_GAIN		V4L2_CID_GAIN
-#endif
+#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x07)
 
 #define SC535HAI_BITS_PER_SAMPLE	10
 #define SC535HAI_LINK_FREQ_450		450000000
 
-/* 2 lane */
-#define PIXEL_RATE_WITH_450M_10BIT_2L	(SC535HAI_LINK_FREQ_450 * 2 * \
-					2 / SC535HAI_BITS_PER_SAMPLE)
-/* 4 lane */
+/* 4 lane default pixel rate helper */
 #define PIXEL_RATE_WITH_450M_10BIT_4L	(SC535HAI_LINK_FREQ_450 * 2 / \
 					SC535HAI_BITS_PER_SAMPLE * 4)
 
-#define SC535HAI_XVCLK_FREQ		27000000
 
 #define CHIP_ID				0xce78
 #define SC535HAI_REG_CHIP_ID		0x3107
@@ -64,6 +55,10 @@
 #define SC535HAI_MIPI_CTRL_ON		0x00
 #define SC535HAI_MIPI_CTRL_OFF		0xff
 
+/* PLL/timing adjust used by quick-stream standby */
+#define SC535HAI_REG_PLL_CTRL0		0x36e9
+#define SC535HAI_REG_PLL_CTRL1		0x36f9
+
 #define SC535HAI_REG_CTRL_MODE		0x0100
 #define SC535HAI_MODE_SW_STANDBY	0x0
 #define SC535HAI_MODE_STREAMING		BIT(0)
@@ -71,7 +66,6 @@
 #define SC535HAI_REG_EXPOSURE_H		0x3e00
 #define SC535HAI_REG_EXPOSURE_M		0x3e01
 #define SC535HAI_REG_EXPOSURE_L		0x3e02
-#define SC535HAI_REG_SEXPOSURE_H	0x3e22
 #define SC535HAI_REG_SEXPOSURE_M	0x3e04
 #define SC535HAI_REG_SEXPOSURE_L	0x3e05
 
@@ -90,15 +84,11 @@
 #define SC535HAI_REG_MAX_SEXPOSURE_H	0x3e23
 #define SC535HAI_REG_MAX_SEXPOSURE_L	0x3e24
 #define SC535HAI_GAIN_MIN		0x20
-#define SC535HAI_GAIN_MAX		40803 //79.695*16*32	(99614)	//48.64*16*128
+#define SC535HAI_GAIN_MAX		40803	/* 79.695 * 16 * 32 */
 #define SC535HAI_GAIN_STEP		1
-#define SC535HAI_GAIN_DEFAULT		0x20 //0x80 // Note that the benchmark is 0x20
+#define SC535HAI_GAIN_DEFAULT		0x20	/* benchmark gain unit */
 #define SC535HAI_LGAIN			0
 #define SC535HAI_SGAIN			1
-
-#define SC535HAI_REG_GROUP_HOLD		0x3800//0x3812
-#define SC535HAI_GROUP_HOLD_START	0x00
-#define SC535HAI_GROUP_HOLD_END		0x30 // Not used
 
 #define SC535HAI_REG_TEST_PATTERN	0x4501
 #define SC535HAI_TEST_PATTERN_BIT_MASK	BIT(3)
@@ -112,15 +102,13 @@
 #define SC535HAI_FETCH_EXP_M(VAL)	(((VAL) >> 4) & 0xFF)
 #define SC535HAI_FETCH_EXP_L(VAL)	(((VAL) & 0xF) << 4)
 
-#define SC535HAI_FETCH_MIRROR(VAL, ENABLE)	(ENABLE ? VAL | 0x06 : VAL & 0xf9)
-#define SC535HAI_FETCH_FLIP(VAL, ENABLE)	(ENABLE ? VAL | 0x60 : VAL & 0x9f)
+#define SC535HAI_FETCH_MIRROR(VAL, ENABLE)	((ENABLE) ? (VAL) | 0x06 : (VAL) & 0xf9)
+#define SC535HAI_FETCH_FLIP(VAL, ENABLE)	((ENABLE) ? (VAL) | 0x60 : (VAL) & 0x9f)
 
-#define REG_DELAY			0xFFFE
 #define REG_NULL			0xFFFF
 
 #define SC535HAI_REG_VALUE_08BIT	1
 #define SC535HAI_REG_VALUE_16BIT	2
-#define SC535HAI_REG_VALUE_24BIT	3
 
 #define OF_CAMERA_PINCTRL_STATE_DEFAULT	"rockchip,camera_default"
 #define OF_CAMERA_PINCTRL_STATE_SLEEP	"rockchip,camera_sleep"
@@ -174,7 +162,6 @@ struct sc535hai {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl	*exposure;
 	struct v4l2_ctrl	*anal_gain;
-	struct v4l2_ctrl	*digi_gain;
 	struct v4l2_ctrl	*hblank;
 	struct v4l2_ctrl	*vblank;
 	struct v4l2_ctrl	*pixel_rate;
@@ -195,7 +182,10 @@ struct sc535hai {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	bool			is_standby;
 	bool			enable_light_ctl;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
@@ -464,19 +454,18 @@ static const struct regval sc535hai_linear_10_2592x1944_30fps_2lane_regs[] = {
 	{0x57ad, 0x00},
 	{0x36e9, 0x44},
 	{0x37f9, 0x04},
-	// {0x0100, 0x01},
 	{REG_NULL, 0x00},
 };
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  * max_framerate 15fps
  * mipi_datarate per lane 900Mbps, 2lane
  *
  * avdd=2.800000
  * dovdd=1.800000
  * dvdd=1.2
- * Cleaned_0x0e_SC535HAI_raw_MIPI_24Minput_2Lane_10bit_900Mbps_2592x1944_15fps_SHDR_VC.ini
+ * Cleaned_0x0e_SC535HAI_raw_MIPI_27Minput_2Lane_10bit_900Mbps_2592x1944_15fps_SHDR_VC.ini
  */
 static const struct regval sc535hai_hdr2_10_2592x1944_15fps_2lane_regs[] = {
 	{0x0103, 0x01},
@@ -722,7 +711,6 @@ static const struct regval sc535hai_hdr2_10_2592x1944_15fps_2lane_regs[] = {
 	{0x57ad, 0x00},
 	{0x36e9, 0x53},
 	{0x37f9, 0x00},
-	// {0x0100, 0x01},
 	{REG_NULL, 0x00},
 };
 
@@ -975,7 +963,6 @@ static const struct regval sc535hai_linear_10_2592x1944_30fps_4lane_regs[] = {
 	{0x57ad, 0x00},
 	{0x36e9, 0x44},
 	{0x37f9, 0x24},
-	// {0x0100, 0x01},
 	{REG_NULL, 0x00},
 };
 
@@ -1258,7 +1245,7 @@ static const struct sc535hai_mode supported_modes_4lane[] = {
 			.denominator = 300000,
 		},
 		.exp_def = 0x0040,
-		.hts_def = 0x5dc * 2,
+		.hts_def = 0x5dc * 4,
 		.vts_def = 0x07d0,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.global_reg_list = sc535hai_global_4lane_regs,
@@ -1277,7 +1264,7 @@ static const struct sc535hai_mode supported_modes_4lane[] = {
 			.numerator = 10000,
 			.denominator = 300000,
 		},
-		.exp_def = 0x0040,//mark
+		.exp_def = 0x0040,
 		.hts_def = 0xbb8,
 		.vts_def = 0x0fa0,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
@@ -1288,9 +1275,9 @@ static const struct sc535hai_mode supported_modes_4lane[] = {
 		.link_freq_idx = 0,
 		.bpp = 10,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,//L->csi wr0
+		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,	/* L -> csi wr0 */
 		.vc[PAD2] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,//M->csi wr2
+		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,	/* M -> csi wr2 */
 		.lanes = 4,
 	},
 };
@@ -1303,7 +1290,7 @@ static const struct sc535hai_mode supported_modes_2lane[] = {
 			.numerator = 10000,
 			.denominator = 300000,
 		},
-		.exp_def = 0x0040,//mark
+		.exp_def = 0x0040,
 		.hts_def = 0x5dc * 2,
 		.vts_def = 0x07d0,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
@@ -1323,8 +1310,8 @@ static const struct sc535hai_mode supported_modes_2lane[] = {
 			.numerator = 10000,
 			.denominator = 150000,
 		},
-		.exp_def = 0x0040,//mark
-		.hts_def = 0x5dc,
+		.exp_def = 0x0040,
+		.hts_def = 0x5dc * 2,
 		.vts_def = 0x0fa0,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.global_reg_list = sc535hai_global_2lane_regs,
@@ -1334,9 +1321,9 @@ static const struct sc535hai_mode supported_modes_2lane[] = {
 		.link_freq_idx = 0,
 		.bpp = 10,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,//L->csi wr0
+		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,	/* L -> csi wr0 */
 		.vc[PAD2] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,//M->csi wr2
+		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,	/* M -> csi wr2 */
 		.lanes = 2,
 	},
 };
@@ -1351,10 +1338,7 @@ static const s64 link_freq_menu_items[] = {
 
 static const char *const sc535hai_test_pattern_menu[] = {
 	"Disabled",
-	"Vertical Color Bar Type 1",
-	"Vertical Color Bar Type 2",
-	"Vertical Color Bar Type 3",
-	"Vertical Color Bar Type 4",
+	"Vertical Color Bar",
 };
 
 /* Write registers up to 4 at a time */
@@ -1445,7 +1429,7 @@ static int sc535hai_set_gain_reg(struct sc535hai *sc535hai, u32 gain, int mode)
 		gain = SC535HAI_GAIN_MAX;
 
 	gain_factor = gain * 1000 / 32;
-	if (gain_factor < 2000) {		/*Start again 1.0x - 2.0x gain */
+	if (gain_factor < 2000) {		/* Start again 1.0x - 2.0x gain */
 		coarse_again = 0x00;
 		coarse_dgain = 0x00;
 		fine_dgain = 0x80;
@@ -1482,7 +1466,7 @@ static int sc535hai_set_gain_reg(struct sc535hai *sc535hai, u32 gain, int mode)
 		fine_dgain = 0x80;
 		fine_again = gain_factor * 32 / 40480;
 	} else if (gain_factor < 79695 * 2) {
-		//open dgain begin  max digital gain 4X
+		/* open dgain begin, max digital gain 4X */
 		coarse_again = 0x8f;
 		coarse_dgain = 0x00;
 		fine_again = 0x3f;
@@ -1511,37 +1495,48 @@ static int sc535hai_set_gain_reg(struct sc535hai *sc535hai, u32 gain, int mode)
 					 SC535HAI_REG_DIG_GAIN,
 					 SC535HAI_REG_VALUE_08BIT,
 					 coarse_dgain);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_DIG_FINE_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  fine_dgain);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_ANA_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  coarse_again);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_ANA_FINE_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  fine_again);
-	} else {
+		if (ret)
+			return ret;
 		ret = sc535hai_write_reg(sc535hai->client,
-					 SC535HAI_REG_SDIG_GAIN,
+					 SC535HAI_REG_DIG_FINE_GAIN,
 					 SC535HAI_REG_VALUE_08BIT,
-					 coarse_dgain);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_SDIG_FINE_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  fine_dgain);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_SANA_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  coarse_again);
-		ret |= sc535hai_write_reg(sc535hai->client,
-					  SC535HAI_REG_SANA_FINE_GAIN,
-					  SC535HAI_REG_VALUE_08BIT,
-					  fine_again);
+					 fine_dgain);
+		if (ret)
+			return ret;
+		ret = sc535hai_write_reg(sc535hai->client,
+					 SC535HAI_REG_ANA_GAIN,
+					 SC535HAI_REG_VALUE_08BIT,
+					 coarse_again);
+		if (ret)
+			return ret;
+		return sc535hai_write_reg(sc535hai->client,
+						  SC535HAI_REG_ANA_FINE_GAIN,
+						  SC535HAI_REG_VALUE_08BIT,
+						  fine_again);
 	}
-	return ret;
+
+	ret = sc535hai_write_reg(sc535hai->client,
+				SC535HAI_REG_SDIG_GAIN,
+				SC535HAI_REG_VALUE_08BIT,
+				coarse_dgain);
+	if (ret)
+		return ret;
+	ret = sc535hai_write_reg(sc535hai->client,
+				SC535HAI_REG_SDIG_FINE_GAIN,
+				SC535HAI_REG_VALUE_08BIT,
+				fine_dgain);
+	if (ret)
+		return ret;
+	ret = sc535hai_write_reg(sc535hai->client,
+				SC535HAI_REG_SANA_GAIN,
+				SC535HAI_REG_VALUE_08BIT,
+				coarse_again);
+	if (ret)
+		return ret;
+	return sc535hai_write_reg(sc535hai->client,
+					 SC535HAI_REG_SANA_FINE_GAIN,
+					 SC535HAI_REG_VALUE_08BIT,
+					 fine_again);
 }
 
 static int sc535hai_set_hdrae(struct sc535hai *sc535hai,
@@ -1571,7 +1566,7 @@ static int sc535hai_set_hdrae(struct sc535hai *sc535hai,
 		m_a_gain, s_exp_time, s_a_gain);
 
 	if (sc535hai->cur_mode->hdr_mode == HDR_X2) {
-		//2 stagger
+		/* 2 stagger */
 		l_a_gain = m_a_gain;
 		l_exp_time = m_exp_time;
 	}
@@ -1580,16 +1575,26 @@ static int sc535hai_set_hdrae(struct sc535hai *sc535hai,
 				SC535HAI_REG_MAX_SEXPOSURE_H,
 				SC535HAI_REG_VALUE_08BIT,
 				&s_max_exp_time_h);
-	ret |= sc535hai_read_reg(sc535hai->client,
+	if (ret)
+		return ret;
+	ret = sc535hai_read_reg(sc535hai->client,
 				 SC535HAI_REG_MAX_SEXPOSURE_L,
 				 SC535HAI_REG_VALUE_08BIT,
 				 &s_max_exp_time_l);
+	if (ret)
+		return ret;
 	s_max_exp_time = (s_max_exp_time_h << 8) | s_max_exp_time_l;
 
-	l_exp_max = sc535hai->cur_vts - s_max_exp_time - 11;  //{vts-(3e23~3e24)}-11
+	/* Guard against u32 underflow if the max short exposure
+	 * register reads an unexpected value.
+	 */
+	if (s_max_exp_time + 11 >= sc535hai->cur_vts)
+		return -EINVAL;
+
+	l_exp_max = sc535hai->cur_vts - s_max_exp_time - 11; /* {vts-(3e23~3e24)}-11 */
 	if (l_exp_time > l_exp_max)
 		l_exp_time = l_exp_max;
-	if (s_exp_time > s_max_exp_time - 9)  //{3e23~3e24}-9
+	if (s_max_exp_time >= 9 && s_exp_time > s_max_exp_time - 9) /* {3e23~3e24}-9 */
 		s_exp_time = s_max_exp_time - 9;
 
 	ret |= sc535hai_write_reg(sc535hai->client,
@@ -1630,20 +1635,26 @@ static const struct sc535hai_mode *
 sc535hai_find_best_fit(struct sc535hai *sc535hai, struct v4l2_subdev_format *fmt)
 {
 	struct v4l2_mbus_framefmt *framefmt = &fmt->format;
+	const struct sc535hai_mode *mode;
 	int dist;
 	int cur_best_fit = 0;
 	int cur_best_fit_dist = -1;
 	unsigned int i;
 
+	/*
+	 * All modes share the same resolution and bus format, only
+	 * match modes with the current HDR mode so set_fmt() never
+	 * silently switches between linear and HDR; the HDR mode is
+	 * selected via RKMODULE_SET_HDR_CFG.
+	 */
 	for (i = 0; i < sc535hai->cfg_num; i++) {
-		dist = sc535hai_get_reso_dist(&sc535hai->supported_modes[i], framefmt);
+		mode = &sc535hai->supported_modes[i];
+		if (mode->hdr_mode != sc535hai->cur_mode->hdr_mode)
+			continue;
+		dist = sc535hai_get_reso_dist(mode, framefmt);
 		if (cur_best_fit_dist == -1 || dist < cur_best_fit_dist) {
 			cur_best_fit_dist = dist;
 			cur_best_fit = i;
-		} else if (dist == cur_best_fit_dist &&
-			   framefmt->code == sc535hai->supported_modes[i].bus_fmt) {
-			cur_best_fit = i;
-			break;
 		}
 	}
 
@@ -1677,6 +1688,7 @@ static int sc535hai_set_fmt(struct v4l2_subdev *sd,
 #endif
 	} else {
 		sc535hai->cur_mode = mode;
+		sc535hai->cur_vts = mode->vts_def;
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(sc535hai->hblank, h_blank,
 					 h_blank, 1, h_blank);
@@ -1684,9 +1696,14 @@ static int sc535hai_set_fmt(struct v4l2_subdev *sd,
 		__v4l2_ctrl_modify_range(sc535hai->vblank, vblank_def,
 					 SC535HAI_VTS_MAX - mode->height,
 					 1, vblank_def);
+		__v4l2_ctrl_modify_range(sc535hai->exposure,
+					 sc535hai->exposure->minimum,
+					 mode->vts_def - 8,
+					 sc535hai->exposure->step,
+					 sc535hai->exposure->default_value);
 		dst_link_freq = mode->link_freq_idx;
-		dst_pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
-				 mode->bpp * 2 * lanes;
+		dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->link_freq_idx] *
+					 2 * lanes, mode->bpp);
 		__v4l2_ctrl_s_ctrl_int64(sc535hai->pixel_rate,
 					 dst_pixel_rate);
 		__v4l2_ctrl_s_ctrl(sc535hai->link_freq,
@@ -1704,9 +1721,10 @@ static int sc535hai_get_fmt(struct v4l2_subdev *sd,
 			    struct v4l2_subdev_format *fmt)
 {
 	struct sc535hai *sc535hai = to_sc535hai(sd);
-	const struct sc535hai_mode *mode = sc535hai->cur_mode;
+	const struct sc535hai_mode *mode;
 
 	mutex_lock(&sc535hai->mutex);
+	mode = sc535hai->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -1768,14 +1786,16 @@ static int sc535hai_enable_test_pattern(struct sc535hai *sc535hai, u32 pattern)
 
 	ret = sc535hai_read_reg(sc535hai->client, SC535HAI_REG_TEST_PATTERN,
 				SC535HAI_REG_VALUE_08BIT, &val);
+	if (ret)
+		return ret;
+
 	if (pattern)
 		val |= SC535HAI_TEST_PATTERN_BIT_MASK;
 	else
 		val &= ~SC535HAI_TEST_PATTERN_BIT_MASK;
 
-	ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_TEST_PATTERN,
-				  SC535HAI_REG_VALUE_08BIT, val);
-	return ret;
+	return sc535hai_write_reg(sc535hai->client, SC535HAI_REG_TEST_PATTERN,
+				 SC535HAI_REG_VALUE_08BIT, val);
 }
 
 static int sc535hai_g_frame_interval(struct v4l2_subdev *sd,
@@ -1788,6 +1808,7 @@ static int sc535hai_g_frame_interval(struct v4l2_subdev *sd,
 		fi->interval = sc535hai->cur_fps;
 	else
 		fi->interval = mode->max_fps;
+
 	return 0;
 }
 
@@ -1825,9 +1846,6 @@ static int sc535hai_s_frame_interval(struct v4l2_subdev *sd,
 	u64 pixel_rate = 0;
 	int fps;
 
-	if (sc535hai->streaming)
-		return -EBUSY;
-
 	if (fi->pad != 0)
 		return -EINVAL;
 
@@ -1836,13 +1854,20 @@ static int sc535hai_s_frame_interval(struct v4l2_subdev *sd,
 		return -EINVAL;
 	}
 	fps = DIV_ROUND_CLOSEST(fract->denominator, fract->numerator);
+	mutex_lock(&sc535hai->mutex);
+	if (sc535hai->streaming) {
+		mutex_unlock(&sc535hai->mutex);
+		return -EBUSY;
+	}
 	mode = sc535hai_find_mode(sc535hai, fps);
 	if (mode == NULL) {
+		mutex_unlock(&sc535hai->mutex);
 		v4l2_err(sd, "couldn't match fi\n");
 		return -EINVAL;
 	}
 
 	sc535hai->cur_mode = mode;
+	sc535hai->cur_vts = mode->vts_def;
 
 	h_blank = mode->hts_def - mode->width;
 	__v4l2_ctrl_modify_range(sc535hai->hblank, h_blank,
@@ -1851,14 +1876,15 @@ static int sc535hai_s_frame_interval(struct v4l2_subdev *sd,
 	__v4l2_ctrl_modify_range(sc535hai->vblank, vblank_def,
 				 SC535HAI_VTS_MAX - mode->height,
 				 1, vblank_def);
-	pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
-		     mode->bpp * 2 * mode->lanes;
+	pixel_rate = div_u64((u64)link_freq_menu_items[mode->link_freq_idx] *
+			     2 * mode->lanes, mode->bpp);
 
 	__v4l2_ctrl_s_ctrl_int64(sc535hai->pixel_rate,
 				 pixel_rate);
 	__v4l2_ctrl_s_ctrl(sc535hai->link_freq,
 			   mode->link_freq_idx);
 	sc535hai->cur_fps = mode->max_fps;
+	mutex_unlock(&sc535hai->mutex);
 
 	return 0;
 }
@@ -1904,7 +1930,6 @@ static int sc535hai_set_setting(struct sc535hai *sc535hai, struct rk_sensor_sett
 	u64 pixel_rate = 0;
 	const struct sc535hai_mode *mode = NULL;
 	const struct sc535hai_mode *match = NULL;
-	u8 lane = sc535hai->bus_cfg.bus.mipi_csi2.num_data_lanes;
 
 	dev_info(&sc535hai->client->dev,
 		 "sensor setting: %d x %d, fps:%d fmt:%d, mode:%d\n",
@@ -1929,29 +1954,34 @@ static int sc535hai_set_setting(struct sc535hai *sc535hai, struct rk_sensor_sett
 	if (match) {
 		dev_info(&sc535hai->client->dev, "-----%s: match the support mode, mode idx:%d-----\n",
 			 __func__, i);
-		sc535hai->cur_mode = mode;
+		sc535hai->cur_mode = match;
 
-		h_blank = mode->hts_def - mode->width;
+		h_blank = match->hts_def - match->width;
 		__v4l2_ctrl_modify_range(sc535hai->hblank, h_blank,
 					 h_blank, 1, h_blank);
-		vblank_def = mode->vts_def - mode->height;
+		vblank_def = match->vts_def - match->height;
 		__v4l2_ctrl_modify_range(sc535hai->vblank, vblank_def,
-					 SC535HAI_VTS_MAX - mode->height,
+					 SC535HAI_VTS_MAX - match->height,
 					 1, vblank_def);
+		__v4l2_ctrl_modify_range(sc535hai->exposure,
+					 sc535hai->exposure->minimum,
+					 match->vts_def - 8,
+					 sc535hai->exposure->step,
+					 sc535hai->exposure->default_value);
 
 
-		__v4l2_ctrl_s_ctrl(sc535hai->link_freq, mode->link_freq_idx);
-		pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
-			     mode->bpp * 2 * lane;
+		__v4l2_ctrl_s_ctrl(sc535hai->link_freq, match->link_freq_idx);
+		pixel_rate = div_u64((u64)link_freq_menu_items[match->link_freq_idx] *
+				 2 * match->lanes, match->bpp);
 		__v4l2_ctrl_s_ctrl_int64(sc535hai->pixel_rate, pixel_rate);
 		dev_info(&sc535hai->client->dev, "freq_idx:%d pixel_rate:%lld\n",
-			 mode->link_freq_idx, pixel_rate);
+			 match->link_freq_idx, pixel_rate);
 
-		sc535hai->cur_vts = mode->vts_def;
-		sc535hai->cur_fps = mode->max_fps;
+		sc535hai->cur_vts = match->vts_def;
+		sc535hai->cur_fps = match->max_fps;
 
 		dev_info(&sc535hai->client->dev, "hts_def:%d cur_vts:%d cur_fps:%d\n",
-			 mode->hts_def, mode->vts_def,
+			 match->hts_def, match->vts_def,
 			 sc535hai->cur_fps.denominator / sc535hai->cur_fps.numerator);
 	} else {
 		dev_err(&sc535hai->client->dev, "couldn't match the support modes\n");
@@ -1989,8 +2019,11 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc535hai->cur_mode->hdr_mode)
+		mutex_lock(&sc535hai->mutex);
+		if (hdr->hdr_mode == sc535hai->cur_mode->hdr_mode) {
+			mutex_unlock(&sc535hai->mutex);
 			return 0;
+		}
 		w = sc535hai->cur_mode->width;
 		h = sc535hai->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc535hai->cur_mode->max_fps.denominator,
@@ -2019,6 +2052,7 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			ret = -EINVAL;
 		} else {
 			sc535hai->cur_mode = &sc535hai->supported_modes[cur_best_fit];
+			sc535hai->cur_vts = sc535hai->cur_mode->vts_def;
 			mode = sc535hai->cur_mode;
 			w = mode->hts_def - mode->width;
 			h = mode->vts_def - mode->height;
@@ -2026,20 +2060,26 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			__v4l2_ctrl_modify_range(sc535hai->vblank, h,
 						 SC535HAI_VTS_MAX - sc535hai->cur_mode->height,
 						 1, h);
+			__v4l2_ctrl_modify_range(sc535hai->exposure,
+						 sc535hai->exposure->minimum,
+						 mode->vts_def - 8,
+						 sc535hai->exposure->step,
+						 sc535hai->exposure->default_value);
 			sc535hai->cur_fps = sc535hai->cur_mode->max_fps;
 
 			dst_link_freq = mode->link_freq_idx;
-			dst_pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
-					 mode->bpp * 2 * lanes;
+			dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->link_freq_idx] *
+						 2 * lanes, mode->bpp);
 			__v4l2_ctrl_s_ctrl_int64(sc535hai->pixel_rate,
 						 dst_pixel_rate);
 			__v4l2_ctrl_s_ctrl(sc535hai->link_freq,
 					   dst_link_freq);
 		}
+		mutex_unlock(&sc535hai->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
-		sc535hai_set_hdrae(sc535hai, arg);
-		if (sc535hai->cam_sw_inf)
+		ret = sc535hai_set_hdrae(sc535hai, arg);
+		if (!ret && sc535hai->cam_sw_inf)
 			memcpy(&sc535hai->cam_sw_inf->hdr_ae, (struct preisp_hdrae_exp_s *)(arg),
 			       sizeof(struct preisp_hdrae_exp_s));
 		break;
@@ -2051,45 +2091,47 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			sc535hai->light_param.light_enable = stream;
 			light_ctl_write(sc535hai->module_index, &sc535hai->light_param);
 		}
+		mutex_lock(&sc535hai->mutex);
 		if (sc535hai->standby_hw) {	/* hardware standby */
 			if (stream) {
 				u32 val;
 
+				/* clear before ctrl setup so set_ctrl can program regs */
+				sc535hai->is_standby = false;
 				/* pwdn gpio pull up */
 				if (!IS_ERR(sc535hai->pwdn_gpio))
 					gpiod_set_value_cansleep(sc535hai->pwdn_gpio, 1);
+				/* Make sure __v4l2_ctrl_handler_setup can be called correctly */
+				usleep_range(4000, 5000);
 				/* mipi clk on */
 				ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_MIPI_CTRL,
 							  SC535HAI_REG_VALUE_08BIT,
 							  SC535HAI_MIPI_CTRL_ON);
 				/* adjust timing */
-				ret |= sc535hai_read_reg(sc535hai->client, 0x36e9,
+				ret |= sc535hai_read_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL0,
 							 SC535HAI_REG_VALUE_08BIT, &val);
 				val &= 0x7f;
-				ret |= sc535hai_write_reg(sc535hai->client, 0x36e9,
+				ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL0,
 							  SC535HAI_REG_VALUE_08BIT,
 							  val);
-				ret |= sc535hai_read_reg(sc535hai->client, 0x36f9,
+				ret |= sc535hai_read_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL1,
 							 SC535HAI_REG_VALUE_08BIT, &val);
 				val &= 0x7f;
-				ret |= sc535hai_write_reg(sc535hai->client, 0x36f9,
+				ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL1,
 							  SC535HAI_REG_VALUE_08BIT,
 							  val);
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
 				if (__v4l2_ctrl_handler_setup(&sc535hai->ctrl_handler))
-					dev_err(&sc535hai->client->dev, "__v4l2_ctrl_handler_setup fail!");
-				if (sc535hai->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
-					if (sc535hai->cam_sw_inf) {
-						ret = sc535hai_ioctl(&sc535hai->subdev,
-								     PREISP_CMD_SET_HDRAE_EXP,
-								     &sc535hai->cam_sw_inf->hdr_ae);
-						if (ret) {
-							dev_err(&sc535hai->client->dev,
-								"init exp fail in hdr mode\n");
-							return ret;
-						}
-					}
+					dev_err(&sc535hai->client->dev,
+						"__v4l2_ctrl_handler_setup fail!\n");
+				if (sc535hai->cur_mode->hdr_mode != NO_HDR &&
+				    sc535hai->cam_sw_inf) {
+					ret |= sc535hai_set_hdrae(sc535hai,
+								  &sc535hai->cam_sw_inf->hdr_ae);
+					if (ret)
+						dev_err(&sc535hai->client->dev,
+							"init exp fail in hdr mode\n");
 				}
 #endif
 
@@ -2099,21 +2141,20 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 							  SC535HAI_MODE_STREAMING);
 				dev_info(&sc535hai->client->dev,
 					 "quickstream, streaming on: exit hw standby mode\n");
-				sc535hai->is_standby = false;
 			} else {
 				u32 val;
 
 				/* adjust timing */
-				ret |= sc535hai_read_reg(sc535hai->client, 0x36e9,
+				ret |= sc535hai_read_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL0,
 							 SC535HAI_REG_VALUE_08BIT, &val);
 				val |= 0x80;
-				ret |= sc535hai_write_reg(sc535hai->client, 0x36e9,
+				ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL0,
 							  SC535HAI_REG_VALUE_08BIT,
 							  val);
-				ret |= sc535hai_read_reg(sc535hai->client, 0x36f9,
+				ret |= sc535hai_read_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL1,
 							 SC535HAI_REG_VALUE_08BIT, &val);
 				val |= 0x80;
-				ret |= sc535hai_write_reg(sc535hai->client, 0x36f9,
+				ret |= sc535hai_write_reg(sc535hai->client, SC535HAI_REG_PLL_CTRL1,
 							  SC535HAI_REG_VALUE_08BIT,
 							  val);
 				/* stream off */
@@ -2152,10 +2193,13 @@ static long sc535hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 					 "quickstream, streaming off: enter soft standby mode\n");
 			}
 		}
+		mutex_unlock(&sc535hai->mutex);
 		break;
 	case RKCIS_CMD_SELECT_SETTING:
 		setting = (struct rk_sensor_setting *)arg;
+		mutex_lock(&sc535hai->mutex);
 		ret = sc535hai_set_setting(sc535hai, setting);
+		mutex_unlock(&sc535hai->mutex);
 		break;
 	case RKCIS_CMD_FLASH_LIGHT_CTRL:
 		dev_info(&sc535hai->client->dev, "set flash light param\n");
@@ -2319,6 +2363,15 @@ static int __sc535hai_start_stream(struct sc535hai *sc535hai)
 
 static int __sc535hai_stop_stream(struct sc535hai *sc535hai)
 {
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc535hai->is_tb_ref_held) {
+		sc535hai->is_tb_ref_held = false;
+		pm_runtime_put(&sc535hai->client->dev);
+	}
 	sc535hai->has_init_exp = false;
 	if (sc535hai->is_thunderboot)
 		sc535hai->is_first_streamoff = true;
@@ -2341,11 +2394,44 @@ static int sc535hai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc535hai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc535hai->is_thunderboot = false;
-			__sc535hai_power_on(sc535hai);
+			ret = __sc535hai_power_on(sc535hai);
+			if (ret) {
+				sc535hai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc535hai->is_thunderboot_ng = true;
 		}
-		ret = pm_runtime_get_sync(&client->dev);
+		ret = pm_runtime_resume_and_get(&client->dev);
 		if (ret < 0) {
-			pm_runtime_put_noidle(&client->dev);
+			if (sc535hai->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc535hai->is_thunderboot_ng = false;
+				sc535hai->is_thunderboot = true;
+				clk_disable_unprepare(sc535hai->xvclk);
+				if (!IS_ERR(sc535hai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc535hai->pwdn_gpio, 0);
+				if (!IS_ERR(sc535hai->reset_gpio))
+					gpiod_set_value_cansleep(sc535hai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc535hai->pins_sleep))
+					pinctrl_select_state(sc535hai->pinctrl,
+							     sc535hai->pins_sleep);
+				if (sc535hai->is_regulators_enabled) {
+					regulator_bulk_disable(SC535HAI_NUM_SUPPLIES,
+							       sc535hai->supplies);
+					sc535hai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc535hai_start_stream(sc535hai);
@@ -2449,6 +2535,7 @@ static int __sc535hai_power_on(struct sc535hai *sc535hai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc535hai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc535hai->reset_gpio))
 		gpiod_set_value_cansleep(sc535hai->reset_gpio, 1);
@@ -2480,7 +2567,16 @@ static void __sc535hai_power_off(struct sc535hai *sc535hai)
 	int ret;
 	struct device *dev = &sc535hai->client->dev;
 
+	/*
+	 * Probe enables xvclk before the thunderboot early-return. Drop
+	 * that enable on every power-off, including remove without stream.
+	 */
 	clk_disable_unprepare(sc535hai->xvclk);
+	if (sc535hai->is_thunderboot_ng) {
+		sc535hai->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc535hai->xvclk);
+	}
 	if (sc535hai->is_thunderboot) {
 		if (sc535hai->is_first_streamoff) {
 			sc535hai->is_thunderboot = false;
@@ -2492,7 +2588,6 @@ static void __sc535hai_power_off(struct sc535hai *sc535hai)
 
 	if (!IS_ERR(sc535hai->pwdn_gpio))
 		gpiod_set_value_cansleep(sc535hai->pwdn_gpio, 0);
-	clk_disable_unprepare(sc535hai->xvclk);
 	if (!IS_ERR(sc535hai->reset_gpio))
 		gpiod_set_value_cansleep(sc535hai->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc535hai->pins_sleep)) {
@@ -2501,7 +2596,10 @@ static void __sc535hai_power_off(struct sc535hai *sc535hai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC535HAI_NUM_SUPPLIES, sc535hai->supplies);
+	if (sc535hai->is_regulators_enabled) {
+		regulator_bulk_disable(SC535HAI_NUM_SUPPLIES, sc535hai->supplies);
+		sc535hai->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
@@ -2521,10 +2619,10 @@ static int __maybe_unused sc535hai_resume(struct device *dev)
 		usleep_range(4000, 5000);
 		cam_sw_write_array(sc535hai->cam_sw_inf);
 
-		if (__v4l2_ctrl_handler_setup(&sc535hai->ctrl_handler))
+		if (v4l2_ctrl_handler_setup(&sc535hai->ctrl_handler))
 			dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
 
-		if (sc535hai->has_init_exp && sc535hai->cur_mode != NO_HDR) {	// hdr mode
+		if (sc535hai->has_init_exp && sc535hai->cur_mode->hdr_mode != NO_HDR) {	/* hdr mode */
 			ret = sc535hai_ioctl(&sc535hai->subdev, PREISP_CMD_SET_HDRAE_EXP,
 					     &sc535hai->cam_sw_inf->hdr_ae);
 			if (ret) {
@@ -2609,6 +2707,9 @@ static int sc535hai_enum_frame_interval(struct v4l2_subdev *sd,
 	struct sc535hai *sc535hai = to_sc535hai(sd);
 
 	if (fie->index >= sc535hai->cfg_num)
+		return -EINVAL;
+
+	if (fie->code != sc535hai->supported_modes[fie->index].bus_fmt)
 		return -EINVAL;
 
 	fie->code = sc535hai->supported_modes[fie->index].bus_fmt;
@@ -2723,8 +2824,9 @@ static int sc535hai_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
-		return 0;
+	ret = pm_runtime_get_if_in_use(&client->dev);
+	if (ret <= 0)
+		return ret;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
@@ -2763,8 +2865,7 @@ static int sc535hai_set_ctrl(struct v4l2_ctrl *ctrl)
 					  (ctrl->val + sc535hai->cur_mode->height)
 					  & 0xff);
 		sc535hai->cur_vts = ctrl->val + sc535hai->cur_mode->height;
-		if (sc535hai->cur_vts != sc535hai->cur_mode->vts_def)
-			sc535hai_modify_fps_info(sc535hai);
+		sc535hai_modify_fps_info(sc535hai);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = sc535hai_enable_test_pattern(sc535hai, ctrl->val);
@@ -2826,21 +2927,21 @@ static int sc535hai_initialize_controls(struct sc535hai *sc535hai)
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"00 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 
 	dst_link_freq = mode->link_freq_idx;
 	/* pixel rate = link frequency * 2 * lanes / BITS_PER_SAMPLE */
-	dst_pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
-			 mode->bpp * 2 * lanes;
+	dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->link_freq_idx] *
+				 2 * lanes, mode->bpp);
 	sc535hai->pixel_rate = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
 				0, PIXEL_RATE_WITH_450M_10BIT_4L, 1, dst_pixel_rate);
 	__v4l2_ctrl_s_ctrl(sc535hai->link_freq, dst_link_freq);
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"11 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 
@@ -2857,7 +2958,7 @@ static int sc535hai_initialize_controls(struct sc535hai *sc535hai)
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"22 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 	exposure_max = mode->vts_def - 8;
@@ -2872,7 +2973,7 @@ static int sc535hai_initialize_controls(struct sc535hai *sc535hai)
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"33 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 	sc535hai->test_pattern = v4l2_ctrl_new_std_menu_items(handler,
@@ -2883,7 +2984,7 @@ static int sc535hai_initialize_controls(struct sc535hai *sc535hai)
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"44 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 	v4l2_ctrl_new_std(handler, &sc535hai_ctrl_ops,
@@ -2891,7 +2992,7 @@ static int sc535hai_initialize_controls(struct sc535hai *sc535hai)
 	if (handler->error) {
 		ret = handler->error;
 		dev_err(&sc535hai->client->dev,
-			"55 Failed to init controls(%d)\n", ret);
+			"Failed to init controls(%d)\n", ret);
 		goto err_free_handler;
 	}
 	v4l2_ctrl_new_std(handler, &sc535hai_ctrl_ops,
@@ -2930,16 +3031,24 @@ static int sc535hai_check_sensor_id(struct sc535hai *sc535hai,
 
 	ret = sc535hai_read_reg(client, SC535HAI_REG_CHIP_ID,
 				SC535HAI_REG_VALUE_16BIT, &id);
+	if (ret) {
+		dev_err(dev, "Failed to read sensor id, ret(%d)\n", ret);
+		return ret;
+	}
 	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%04x), ret(%d)\n", id, ret);
+		dev_err(dev, "Unexpected sensor id(%04x)\n", id);
 		return -ENODEV;
 	}
 
 	/* read identifier id flag 0x8037*/
-	ret |= sc535hai_read_reg(client, SC535HAI_REG_CHIP_FLG,
-				 SC535HAI_REG_VALUE_08BIT, &flag);
+	ret = sc535hai_read_reg(client, SC535HAI_REG_CHIP_FLG,
+				SC535HAI_REG_VALUE_08BIT, &flag);
+	if (ret) {
+		dev_err(dev, "Failed to read sensor id flag, ret(%d)\n", ret);
+		return ret;
+	}
 	if (flag != 0) {
-		dev_err(dev, "Unexpected id flag(0x%02x), ret(%d)\n", flag, ret);
+		dev_err(dev, "Unexpected id flag(0x%02x)\n", flag);
 		return -ENODEV;
 	}
 
@@ -3016,7 +3125,7 @@ static int sc535hai_probe(struct i2c_client *client,
 	char facing[2];
 	int ret;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -3072,10 +3181,11 @@ static int sc535hai_probe(struct i2c_client *client,
 
 	sc535hai->client = client;
 	find_terminal_resolution(sc535hai);
+	sc535hai->cur_vts = sc535hai->cur_mode->vts_def;
 	sc535hai->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc535hai->xvclk)) {
 		dev_err(dev, "Failed to get xvclk\n");
-		return -EINVAL;
+		return PTR_ERR(sc535hai->xvclk);
 	}
 
 	if (!sc535hai->is_thunderboot)
@@ -3123,6 +3233,24 @@ static int sc535hai_probe(struct i2c_client *client,
 	if (ret)
 		goto err_destroy_mutex;
 
+	/*
+	 * Initialize the cam_sw framework before the first power on so
+	 * the regulator/pin info is available to __sc535hai_power_on();
+	 * the cam_sw_* helpers are NULL-safe when the framework is
+	 * not built in.
+	 */
+	if (!sc535hai->cam_sw_inf) {
+		sc535hai->cam_sw_inf = cam_sw_init();
+		if (sc535hai->cam_sw_inf) {
+			cam_sw_clk_init(sc535hai->cam_sw_inf, sc535hai->xvclk,
+					sc535hai->cur_mode->mclk);
+			cam_sw_reset_pin_init(sc535hai->cam_sw_inf,
+						 sc535hai->reset_gpio, 0);
+			cam_sw_pwdn_pin_init(sc535hai->cam_sw_inf,
+						sc535hai->pwdn_gpio, 1);
+		}
+	}
+
 	ret = __sc535hai_power_on(sc535hai);
 	if (ret)
 		goto err_free_handler;
@@ -3144,14 +3272,6 @@ static int sc535hai_probe(struct i2c_client *client,
 		goto err_power_off;
 #endif
 
-	if (!sc535hai->cam_sw_inf) {
-		sc535hai->cam_sw_inf = cam_sw_init();
-		cam_sw_clk_init(sc535hai->cam_sw_inf, sc535hai->xvclk,
-				sc535hai->cur_mode->mclk);
-		cam_sw_reset_pin_init(sc535hai->cam_sw_inf, sc535hai->reset_gpio, 0);
-		cam_sw_pwdn_pin_init(sc535hai->cam_sw_inf, sc535hai->pwdn_gpio, 1);
-	}
-
 	memset(facing, 0, sizeof(facing));
 	if (strcmp(sc535hai->module_facing, "back") == 0)
 		facing[0] = 'b';
@@ -3169,13 +3289,23 @@ static int sc535hai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc535hai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc535hai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc535hai->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -3186,6 +3316,8 @@ err_free_handler:
 	v4l2_ctrl_handler_free(&sc535hai->ctrl_handler);
 err_destroy_mutex:
 	mutex_destroy(&sc535hai->mutex);
+	if (sc535hai->cam_sw_inf)
+		cam_sw_deinit(sc535hai->cam_sw_inf);
 
 	return ret;
 }
@@ -3204,6 +3336,13 @@ static int sc535hai_remove(struct i2c_client *client)
 
 	cam_sw_deinit(sc535hai->cam_sw_inf);
 
+	if (sc535hai->is_tb_ref_held) {
+		sc535hai->is_tb_ref_held = false;
+		/* Allow __sc535hai_power_off() to run the full teardown. */
+		sc535hai->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
+
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc535hai_power_off(sc535hai);
@@ -3221,9 +3360,10 @@ MODULE_DEVICE_TABLE(of, sc535hai_of_match);
 #endif
 
 static const struct i2c_device_id sc535hai_match_id[] = {
-	{ "smartsens,sc535hai", 0 },
+	{ "sc535hai", 0 },
 	{ },
 };
+MODULE_DEVICE_TABLE(i2c, sc535hai_match_id);
 
 static struct i2c_driver sc535hai_i2c_driver = {
 	.driver = {
