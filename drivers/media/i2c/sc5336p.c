@@ -12,7 +12,7 @@
  * V0.0X01.0X06 add support for light control
  */
 
-// #define DEBUG
+/* #define DEBUG */
 
 #include <linux/clk.h>
 #include <linux/device.h>
@@ -53,9 +53,6 @@
 /* 2 lane */
 #define PIXEL_RATE_WITH_432M_10BIT_2L	(SC5336P_LINK_FREQ_432 * 2 * \
 					2 / SC5336P_BITS_PER_SAMPLE)
-/* 4 lane */
-#define PIXEL_RATE_WITH_432M_10BIT_4L	(SC5336P_LINK_FREQ_432 * 2 / \
-					SC5336P_BITS_PER_SAMPLE * 4)
 
 #define SC5336P_XVCLK_FREQ		27000000
 
@@ -90,15 +87,11 @@
 #define SC5336P_REG_SANA_GAIN		0x3e13
 
 #define SC5336P_GAIN_MIN		0x0020
-#define SC5336P_GAIN_MAX		15360 //32 * 15 * 32
+#define SC5336P_GAIN_MAX		15360	/* 32 * 15 * 32 */
 #define SC5336P_GAIN_STEP		1
 #define SC5336P_GAIN_DEFAULT		0x40
 #define SC5336P_LGAIN			0
 #define SC5336P_SGAIN			1
-
-#define SC5336P_REG_GROUP_HOLD		0x3812
-#define SC5336P_GROUP_HOLD_START	0x00
-#define SC5336P_GROUP_HOLD_END		0x30 // Not used
 
 #define SC5336P_REG_TEST_PATTERN	0x4501
 #define SC5336P_TEST_PATTERN_BIT_MASK	BIT(3)
@@ -115,8 +108,8 @@
 #define SC5336_FETCH_AGAIN_H(VAL)	(((VAL) >> 8) & 0x03)
 #define SC5336_FETCH_AGAIN_L(VAL)	((VAL) & 0xFF)
 
-#define SC5336P_FETCH_MIRROR(VAL, ENABLE)	(ENABLE ? VAL | 0x06 : VAL & 0xf9)
-#define SC5336P_FETCH_FLIP(VAL, ENABLE)		(ENABLE ? VAL | 0x60 : VAL & 0x9f)
+#define SC5336P_FETCH_MIRROR(VAL, ENABLE)	((ENABLE) ? (VAL) | 0x06 : (VAL) & 0xf9)
+#define SC5336P_FETCH_FLIP(VAL, ENABLE)		((ENABLE) ? (VAL) | 0x60 : (VAL) & 0x9f)
 
 #define REG_DELAY			0xFFFE
 #define REG_NULL			0xFFFF
@@ -197,7 +190,10 @@ struct sc5336p {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	bool			is_standby;
 	bool			enable_light_ctl;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
@@ -208,23 +204,6 @@ struct sc5336p {
 
 #define to_sc5336p(sd) container_of(sd, struct sc5336p, subdev)
 
-/*
- * Xclk 24Mhz
- */
-static const struct regval sc5336p_global_4lane_regs[] = {
-	{REG_NULL, 0x00},
-};
-
-/*
- * Xclk 27Mhz
- * max_framerate 30fps
- * mipi_datarate per lane 864Mbps, 4lane
- */
-static const struct regval sc5336p_linear_10_2880x1620_30fps_4lane_regs[] = {	// TODO: check
-
-	{REG_NULL, 0x00},
-};
-
 static const struct regval sc5336p_global_regs_2lane[] = {
 	{REG_NULL, 0x00},
 };
@@ -234,7 +213,7 @@ static const struct regval sc5336p_global_regs_2lane[] = {
  * max_framerate 30fps
  * linear, 10bit
  * mipi_datarate per lane 864Mbps, 2lane
- * Cleaned_0x06_FT_SC5336P_MIPI_27Minput_2Lane_10bit_864Mbps_2880x1620_30fps_ECO_外供1.5V.ini
+ * Cleaned_0x06_FT_SC5336P_MIPI_27Minput_2Lane_10bit_864Mbps_2880x1620_30fps_ECO_ext_1.5V.ini
  */
 static const struct regval sc5336p_linear_10_2880x1620_30fps_2lane_regs[] = {
 	{0x0103, 0x01},
@@ -438,30 +417,6 @@ static const struct regval sc5336p_linear_10_2880x1620_30fps_2lane_regs[] = {
  * }
  */
 
-static const struct sc5336p_mode supported_modes_4lane[] = {	// TODO: check
-	{
-		// TODO: check
-		.width = 2880,
-		.height = 1620,
-		.max_fps = {
-			.numerator = 10000,
-			.denominator = 300000,
-		},
-		.exp_def = 0x0080,//mark
-		.hts_def = 0x2ee * 2,
-		.vts_def = 0x0640,
-		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
-		.global_reg_list = sc5336p_global_4lane_regs,
-		.reg_list = sc5336p_linear_10_2880x1620_30fps_4lane_regs,
-		.hdr_mode = NO_HDR,
-		.mclk = 27000000,
-		.link_freq_idx = 0,
-		.bpp = 10,
-		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
-		.lanes = 4,
-	},
-};
-
 static const struct sc5336p_mode supported_modes_2lane[] = {
 	{
 		.width = 2880,
@@ -577,7 +532,6 @@ static int sc5336p_read_reg(struct i2c_client *client, u16 reg, unsigned int len
 	return 0;
 }
 
-// TODO: check
 static int sc5336p_set_gain_reg(struct sc5336p *sc5336p, u32 gain, int mode)
 {
 	struct i2c_client *client = sc5336p->client;
@@ -594,28 +548,28 @@ static int sc5336p_set_gain_reg(struct sc5336p *sc5336p, u32 gain, int mode)
 		coarse_again = 0x00;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 1000;
-	} else if (gain_factor < 4000) {	// 2.x - 4.x
+	} else if (gain_factor < 4000) {	/* 2.x - 4.x */
 		coarse_again = 0x08;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 2000;
-	} else if (gain_factor < 8000) {	// 4.x - 8.x
+	} else if (gain_factor < 8000) {	/* 4.x - 8.x */
 		coarse_again = 0x09;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 4000;
-	} else if (gain_factor < 16000) {	// 8.x - 16.x
+	} else if (gain_factor < 16000) {	/* 8.x - 16.x */
 		coarse_again = 0x0b;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 8000;
-	} else if (gain_factor < 32000) {	// 16.x - 32.x
+	} else if (gain_factor < 32000) {	/* 16.x - 32.x */
 		coarse_again = 0x0f;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 16000;
-	} else if (gain_factor < 32000 * 2) {	// 32.x - 64.x
+	} else if (gain_factor < 32000 * 2) {	/* 32.x - 64.x */
 		coarse_again = 0x1f;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 32000;
 	} else if (gain_factor < 32000 * 4) {
-		//open dgain begin  max digital gain 4X
+		/* open dgain begin  max digital gain 4X */
 		coarse_again = 0x1f;
 		coarse_dgain = 0x01;
 		fine_dgain = gain_factor * 128 / 32000 / 2;
@@ -673,6 +627,9 @@ static int sc5336p_set_hdrae(struct sc5336p *sc5336p,
 	u32 l_a_gain, m_a_gain, s_a_gain;
 	u32 l_exp_max = 0;
 
+	if (sc5336p->cur_mode->hdr_mode == NO_HDR)
+		return 0;
+
 	if (!sc5336p->has_init_exp && !sc5336p->streaming) {
 		sc5336p->init_hdrae_exp = *ae;
 		sc5336p->has_init_exp = true;
@@ -692,18 +649,20 @@ static int sc5336p_set_hdrae(struct sc5336p *sc5336p,
 		l_a_gain, m_a_gain, s_a_gain);
 
 	if (sc5336p->cur_mode->hdr_mode == HDR_X2) {
-		//2 stagger
+		/* 2 stagger */
 		l_a_gain = m_a_gain;
 		l_exp_time = m_exp_time;
 	}
 
-	l_exp_max = sc5336p->cur_vts - 318 - 16; // vts-(3e23~3e24)-16
-	//set exposure
+	/* half-line units: 2*vts - (3e23~3e24) - 16 */
+	if (sc5336p->cur_vts > (318 + 16) / 2)
+		l_exp_max = 2 * sc5336p->cur_vts - 318 - 16;
+	/* set exposure */
 	l_exp_time = l_exp_time * 2;
 	s_exp_time = s_exp_time * 2;
 	if (l_exp_time > l_exp_max)
 		l_exp_time = l_exp_max;
-	if (s_exp_time > 302)  // (3e23~3e24)-16
+	if (s_exp_time > 302)	/* (3e23~3e24)-16 */
 		s_exp_time = 302;
 
 	ret = sc5336p_write_reg(sc5336p->client,
@@ -718,6 +677,10 @@ static int sc5336p_set_hdrae(struct sc5336p *sc5336p,
 				 SC5336P_REG_EXPOSURE_L,
 				 SC5336P_REG_VALUE_08BIT,
 				 SC5336P_FETCH_EXP_L(l_exp_time));
+	ret |= sc5336p_write_reg(sc5336p->client,
+				 SC5336P_REG_SEXPOSURE_H,
+				 SC5336P_REG_VALUE_08BIT,
+				 SC5336P_FETCH_EXP_H(s_exp_time));
 	ret |= sc5336p_write_reg(sc5336p->client,
 				 SC5336P_REG_SEXPOSURE_M,
 				 SC5336P_REG_VALUE_08BIT,
@@ -790,6 +753,7 @@ static int sc5336p_set_fmt(struct v4l2_subdev *sd,
 #endif
 	} else {
 		sc5336p->cur_mode = mode;
+		sc5336p->cur_vts = mode->vts_def;
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(sc5336p->hblank, h_blank,
 					 h_blank, 1, h_blank);
@@ -817,7 +781,7 @@ static int sc5336p_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc5336p *sc5336p = to_sc5336p(sd);
-	const struct sc5336p_mode *mode = sc5336p->cur_mode;
+	const struct sc5336p_mode *mode;
 
 	mutex_lock(&sc5336p->mutex);
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
@@ -828,6 +792,7 @@ static int sc5336p_get_fmt(struct v4l2_subdev *sd,
 		return -ENOTTY;
 #endif
 	} else {
+		mode = sc5336p->cur_mode;
 		fmt->format.width = mode->width;
 		fmt->format.height = mode->height;
 		fmt->format.code = mode->bus_fmt;
@@ -881,14 +846,16 @@ static int sc5336p_enable_test_pattern(struct sc5336p *sc5336p, u32 pattern)
 
 	ret = sc5336p_read_reg(sc5336p->client, SC5336P_REG_TEST_PATTERN,
 			       SC5336P_REG_VALUE_08BIT, &val);
+	if (ret)
+		return ret;
+
 	if (pattern)
 		val |= SC5336P_TEST_PATTERN_BIT_MASK;
 	else
 		val &= ~SC5336P_TEST_PATTERN_BIT_MASK;
 
-	ret |= sc5336p_write_reg(sc5336p->client, SC5336P_REG_TEST_PATTERN,
+	return sc5336p_write_reg(sc5336p->client, SC5336P_REG_TEST_PATTERN,
 				 SC5336P_REG_VALUE_08BIT, val);
-	return ret;
 }
 
 static int sc5336p_g_frame_interval(struct v4l2_subdev *sd,
@@ -936,9 +903,7 @@ static int sc5336p_s_frame_interval(struct v4l2_subdev *sd,
 	s64 h_blank, vblank_def;
 	u64 pixel_rate = 0;
 	int fps;
-
-	if (sc5336p->streaming)
-		return -EBUSY;
+	int ret = 0;
 
 	if (fi->pad != 0)
 		return -EINVAL;
@@ -947,14 +912,23 @@ static int sc5336p_s_frame_interval(struct v4l2_subdev *sd,
 		v4l2_err(sd, "error param, check interval param\n");
 		return -EINVAL;
 	}
+
+	mutex_lock(&sc5336p->mutex);
+	if (sc5336p->streaming) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	fps = DIV_ROUND_CLOSEST(fract->denominator, fract->numerator);
 	mode = sc5336p_find_mode(sc5336p, fps);
-	if (mode == NULL) {
+	if (!mode) {
 		v4l2_err(sd, "couldn't match fi\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
 
 	sc5336p->cur_mode = mode;
+	sc5336p->cur_vts = mode->vts_def;
 
 	h_blank = mode->hts_def - mode->width;
 	__v4l2_ctrl_modify_range(sc5336p->hblank, h_blank,
@@ -972,7 +946,9 @@ static int sc5336p_s_frame_interval(struct v4l2_subdev *sd,
 			   mode->link_freq_idx);
 	sc5336p->cur_fps = mode->max_fps;
 
-	return 0;
+unlock:
+	mutex_unlock(&sc5336p->mutex);
+	return ret;
 }
 
 static int sc5336p_g_mbus_config(struct v4l2_subdev *sd,
@@ -1040,7 +1016,7 @@ static int sc5336p_set_setting(struct sc5336p *sc5336p, struct rk_sensor_setting
 	if (match) {
 		dev_info(&sc5336p->client->dev, "-----%s: match the support mode, mode idx:%d-----\n",
 			 __func__, i);
-		sc5336p->cur_mode = mode;
+		sc5336p->cur_mode = match;
 
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(sc5336p->hblank, h_blank,
@@ -1049,8 +1025,6 @@ static int sc5336p_set_setting(struct sc5336p *sc5336p, struct rk_sensor_setting
 		__v4l2_ctrl_modify_range(sc5336p->vblank, vblank_def,
 					 SC5336P_VTS_MAX - mode->height,
 					 1, vblank_def);
-
-
 		__v4l2_ctrl_s_ctrl(sc5336p->link_freq, mode->link_freq_idx);
 		pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
 			     mode->bpp * 2 * lane;
@@ -1100,8 +1074,11 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc5336p->cur_mode->hdr_mode)
+		mutex_lock(&sc5336p->mutex);
+		if (hdr->hdr_mode == sc5336p->cur_mode->hdr_mode) {
+			mutex_unlock(&sc5336p->mutex);
 			return 0;
+		}
 		w = sc5336p->cur_mode->width;
 		h = sc5336p->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc5336p->cur_mode->max_fps.denominator,
@@ -1131,11 +1108,13 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		} else {
 			sc5336p->cur_mode = &sc5336p->supported_modes[cur_best_fit];
 			mode = sc5336p->cur_mode;
+			sc5336p->cur_vts = mode->vts_def;
 			w = mode->hts_def - mode->width;
 			h = mode->vts_def - mode->height;
 			__v4l2_ctrl_modify_range(sc5336p->hblank, w, w, 1, w);
 			__v4l2_ctrl_modify_range(sc5336p->vblank, h,
-						 SC5336P_VTS_MAX - sc5336p->cur_mode->height, 1, h);
+						 SC5336P_VTS_MAX - sc5336p->cur_mode->height,
+						 1, h);
 			sc5336p->cur_fps = sc5336p->cur_mode->max_fps;
 
 			dst_link_freq = mode->link_freq_idx;
@@ -1146,9 +1125,10 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			__v4l2_ctrl_s_ctrl(sc5336p->link_freq,
 					   dst_link_freq);
 		}
+		mutex_unlock(&sc5336p->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
-		sc5336p_set_hdrae(sc5336p, arg);
+		ret = sc5336p_set_hdrae(sc5336p, arg);
 		if (sc5336p->cam_sw_inf)
 			memcpy(&sc5336p->cam_sw_inf->hdr_ae, (struct preisp_hdrae_exp_s *)(arg),
 			       sizeof(struct preisp_hdrae_exp_s));
@@ -1156,9 +1136,14 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	case RKMODULE_SET_QUICK_STREAM:
 		stream = *((u32 *)arg);
 
+		mutex_lock(&sc5336p->mutex);
 		if (sc5336p->enable_light_ctl) {
 			sc5336p->light_param.light_enable = stream;
-			light_ctl_write(sc5336p->module_index, &sc5336p->light_param);
+			ret = light_ctl_write(sc5336p->module_index,
+					      &sc5336p->light_param);
+			if (ret)
+				dev_err(&sc5336p->client->dev,
+					"light ctl write failed(%ld)\n", ret);
 		}
 
 		if (sc5336p->standby_hw) {	/* hardware standby */
@@ -1173,18 +1158,15 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 							 SC5336P_MIPI_CTRL_ON);
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
 				if (__v4l2_ctrl_handler_setup(&sc5336p->ctrl_handler))
-					dev_err(&sc5336p->client->dev, "__v4l2_ctrl_handler_setup fail!");
-				if (sc5336p->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
-					if (sc5336p->cam_sw_inf) {
-						ret = sc5336p_ioctl(&sc5336p->subdev,
-								    PREISP_CMD_SET_HDRAE_EXP,
-								    &sc5336p->cam_sw_inf->hdr_ae);
-						if (ret) {
-							dev_err(&sc5336p->client->dev,
-								"init exp fail in hdr mode\n");
-							return ret;
-						}
-					}
+					dev_err(&sc5336p->client->dev,
+						"__v4l2_ctrl_handler_setup fail!\n");
+				if (sc5336p->cur_mode->hdr_mode != NO_HDR &&
+				    sc5336p->cam_sw_inf) {
+					ret |= sc5336p_set_hdrae(sc5336p,
+								  &sc5336p->cam_sw_inf->hdr_ae);
+					if (ret)
+						dev_err(&sc5336p->client->dev,
+							"init exp fail in hdr mode\n");
 				}
 #endif
 
@@ -1231,10 +1213,13 @@ static long sc5336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 					 "quickstream, streaming off: enter soft standby mode\n");
 			}
 		}
+		mutex_unlock(&sc5336p->mutex);
 		break;
 	case RKCIS_CMD_SELECT_SETTING:
 		setting = (struct rk_sensor_setting *)arg;
+		mutex_lock(&sc5336p->mutex);
 		ret = sc5336p_set_setting(sc5336p, setting);
+		mutex_unlock(&sc5336p->mutex);
 		break;
 	case RKCIS_CMD_FLASH_LIGHT_CTRL:
 		dev_info(&sc5336p->client->dev, "set flash light param\n");
@@ -1382,8 +1367,7 @@ static int __sc5336p_start_stream(struct sc5336p *sc5336p)
 		if (ret)
 			return ret;
 		if (sc5336p->has_init_exp && sc5336p->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc5336p_ioctl(&sc5336p->subdev, PREISP_CMD_SET_HDRAE_EXP,
-					    &sc5336p->init_hdrae_exp);
+			ret = sc5336p_set_hdrae(sc5336p, &sc5336p->init_hdrae_exp);
 			if (ret) {
 				dev_err(&sc5336p->client->dev,
 					"init exp fail in hdr mode\n");
@@ -1398,9 +1382,25 @@ static int __sc5336p_start_stream(struct sc5336p *sc5336p)
 
 static int __sc5336p_stop_stream(struct sc5336p *sc5336p)
 {
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc5336p->is_tb_ref_held) {
+		sc5336p->is_tb_ref_held = false;
+		pm_runtime_put(&sc5336p->client->dev);
+	}
 	sc5336p->has_init_exp = false;
 	if (sc5336p->is_thunderboot)
 		sc5336p->is_first_streamoff = true;
+	if (sc5336p->enable_light_ctl) {
+		sc5336p->light_param.light_enable = 0;
+		if (light_ctl_write(sc5336p->module_index,
+				    &sc5336p->light_param))
+			dev_err(&sc5336p->client->dev,
+				"light ctl write failed\n");
+	}
 	sc5336p->enable_light_ctl = false;
 	return sc5336p_write_reg(sc5336p->client, SC5336P_REG_CTRL_MODE,
 				 SC5336P_REG_VALUE_08BIT, SC5336P_MODE_SW_STANDBY);
@@ -1420,11 +1420,45 @@ static int sc5336p_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc5336p->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc5336p->is_thunderboot = false;
-			__sc5336p_power_on(sc5336p);
+			ret = __sc5336p_power_on(sc5336p);
+			if (ret) {
+				sc5336p->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc5336p->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc5336p->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc5336p->is_thunderboot_ng = false;
+				sc5336p->is_thunderboot = true;
+				clk_disable_unprepare(sc5336p->xvclk);
+				if (!IS_ERR(sc5336p->pwdn_gpio))
+					gpiod_set_value_cansleep(sc5336p->pwdn_gpio, 0);
+				if (!IS_ERR(sc5336p->reset_gpio))
+					gpiod_set_value_cansleep(sc5336p->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc5336p->pins_sleep))
+					pinctrl_select_state(sc5336p->pinctrl,
+							     sc5336p->pins_sleep);
+				if (sc5336p->is_regulators_enabled) {
+					regulator_bulk_disable(SC5336P_NUM_SUPPLIES,
+							       sc5336p->supplies);
+					sc5336p->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc5336p_start_stream(sc5336p);
@@ -1468,7 +1502,7 @@ static int sc5336p_s_power(struct v4l2_subdev *sd, int on)
 						  sc5336p->cur_mode->global_reg_list);
 			if (ret) {
 				v4l2_err(sd, "could not set init registers\n");
-				pm_runtime_put_noidle(&client->dev);
+				pm_runtime_put(&client->dev);
 				goto unlock_and_return;
 			}
 		}
@@ -1528,6 +1562,7 @@ static int __sc5336p_power_on(struct sc5336p *sc5336p)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc5336p->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc5336p->reset_gpio))
 		gpiod_set_value_cansleep(sc5336p->reset_gpio, 1);
@@ -1560,18 +1595,21 @@ static void __sc5336p_power_off(struct sc5336p *sc5336p)
 	struct device *dev = &sc5336p->client->dev;
 
 	clk_disable_unprepare(sc5336p->xvclk);
+	if (sc5336p->is_thunderboot_ng) {
+		sc5336p->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc5336p->xvclk);
+	}
 	if (sc5336p->is_thunderboot) {
-		if (sc5336p->is_first_streamoff) {
-			sc5336p->is_thunderboot = false;
-			sc5336p->is_first_streamoff = false;
-		} else {
+		if (!sc5336p->is_first_streamoff)
 			return;
-		}
+		sc5336p->is_thunderboot = false;
+		sc5336p->is_first_streamoff = false;
 	}
 
+	/* normal path: pwdn/reset/pinctrl/regulator */
 	if (!IS_ERR(sc5336p->pwdn_gpio))
 		gpiod_set_value_cansleep(sc5336p->pwdn_gpio, 0);
-	clk_disable_unprepare(sc5336p->xvclk);
 	if (!IS_ERR(sc5336p->reset_gpio))
 		gpiod_set_value_cansleep(sc5336p->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc5336p->pins_sleep)) {
@@ -1580,13 +1618,16 @@ static void __sc5336p_power_off(struct sc5336p *sc5336p)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC5336P_NUM_SUPPLIES, sc5336p->supplies);
+	if (sc5336p->is_regulators_enabled) {
+		regulator_bulk_disable(SC5336P_NUM_SUPPLIES, sc5336p->supplies);
+		sc5336p->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
 static int __maybe_unused sc5336p_resume(struct device *dev)
 {
-	int ret;
+	int ret = 0;
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct sc5336p *sc5336p = to_sc5336p(sd);
@@ -1601,19 +1642,18 @@ static int __maybe_unused sc5336p_resume(struct device *dev)
 	usleep_range(4000, 5000);
 	cam_sw_write_array(sc5336p->cam_sw_inf);
 
+	mutex_lock(&sc5336p->mutex);
 	if (__v4l2_ctrl_handler_setup(&sc5336p->ctrl_handler))
-		dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
+		dev_err(dev, "__v4l2_ctrl_handler_setup fail!\n");
 
-	if (sc5336p->has_init_exp && sc5336p->cur_mode != NO_HDR) {	// hdr mode
-		ret = sc5336p_ioctl(&sc5336p->subdev, PREISP_CMD_SET_HDRAE_EXP,
-					&sc5336p->cam_sw_inf->hdr_ae);
-		if (ret) {
+	if (sc5336p->has_init_exp && sc5336p->cur_mode->hdr_mode != NO_HDR) {
+		ret = sc5336p_set_hdrae(sc5336p, &sc5336p->cam_sw_inf->hdr_ae);
+		if (ret)
 			dev_err(&sc5336p->client->dev, "set exp fail in hdr mode\n");
-			return ret;
-		}
 	}
+	mutex_unlock(&sc5336p->mutex);
 
-	return 0;
+	return ret;
 }
 
 static int __maybe_unused sc5336p_suspend(struct device *dev)
@@ -1762,7 +1802,7 @@ static int sc5336p_set_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_VBLANK:
 		/* Update max exposure while meeting expected vblanking */
-		max = sc5336p->cur_mode->height + ctrl->val - 5;
+		max = sc5336p->cur_mode->height + ctrl->val - 8;
 		__v4l2_ctrl_modify_range(sc5336p->exposure,
 					 sc5336p->exposure->minimum, max,
 					 sc5336p->exposure->step,
@@ -1775,7 +1815,7 @@ static int sc5336p_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	if (pm_runtime_get_if_in_use(&client->dev) <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1825,6 +1865,8 @@ static int sc5336p_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_HFLIP:
 		ret = sc5336p_read_reg(sc5336p->client, SC5336P_FLIP_MIRROR_REG,
 				       SC5336P_REG_VALUE_08BIT, &val);
+		if (ret)
+			break;
 		ret |= sc5336p_write_reg(sc5336p->client, SC5336P_FLIP_MIRROR_REG,
 					 SC5336P_REG_VALUE_08BIT,
 					 SC5336P_FETCH_MIRROR(val, ctrl->val));
@@ -1832,6 +1874,8 @@ static int sc5336p_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VFLIP:
 		ret = sc5336p_read_reg(sc5336p->client, SC5336P_FLIP_MIRROR_REG,
 				       SC5336P_REG_VALUE_08BIT, &val);
+		if (ret)
+			break;
 		ret |= sc5336p_write_reg(sc5336p->client, SC5336P_FLIP_MIRROR_REG,
 					 SC5336P_REG_VALUE_08BIT,
 					 SC5336P_FETCH_FLIP(val, ctrl->val));
@@ -1880,7 +1924,7 @@ static int sc5336p_initialize_controls(struct sc5336p *sc5336p)
 	dst_pixel_rate = (u32)link_freq_menu_items[mode->link_freq_idx] /
 			 mode->bpp * 2 * lanes;
 	sc5336p->pixel_rate = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
-						0, PIXEL_RATE_WITH_432M_10BIT_4L, 1, dst_pixel_rate);
+						0, PIXEL_RATE_WITH_432M_10BIT_2L, 1, dst_pixel_rate);
 
 	__v4l2_ctrl_s_ctrl(sc5336p->link_freq, dst_link_freq);
 
@@ -1946,12 +1990,17 @@ static int sc5336p_check_sensor_id(struct sc5336p *sc5336p,
 
 	ret = sc5336p_read_reg(client, SC5336P_REG_CHIP_ID,
 			       SC5336P_REG_VALUE_16BIT, &id);
+	if (ret) {
+		dev_err(dev, "Read sensor id failed, ret(%d)\n", ret);
+		return ret;
+	}
+
 	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(0x%04x), ret(%d)\n", id, ret);
+		dev_err(dev, "Unexpected sensor id(0x%04x)\n", id);
 		return -ENODEV;
 	}
 
-	dev_info(dev, "Detected SC5336P (0x%04x) sensor\n", CHIP_ID);
+	dev_info(dev, "Detected SC5336P (0x%04x) sensor\n", id);
 	return 0;
 }
 
@@ -1979,7 +2028,7 @@ static int sc5336p_probe(struct i2c_client *client,
 	int ret;
 	int i, hdr_mode = 0;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -2027,13 +2076,13 @@ static int sc5336p_probe(struct i2c_client *client,
 		return -EINVAL;
 	}
 
-	if (sc5336p->bus_cfg.bus.mipi_csi2.num_data_lanes == 4) {
-		sc5336p->supported_modes = supported_modes_4lane;
-		sc5336p->cfg_num = ARRAY_SIZE(supported_modes_4lane);
-	} else {
-		sc5336p->supported_modes = supported_modes_2lane;
-		sc5336p->cfg_num = ARRAY_SIZE(supported_modes_2lane);
+	if (sc5336p->bus_cfg.bus.mipi_csi2.num_data_lanes != 2) {
+		dev_err(dev, "Only support 2 lane mode\n");
+		return -EINVAL;
 	}
+
+	sc5336p->supported_modes = supported_modes_2lane;
+	sc5336p->cfg_num = ARRAY_SIZE(supported_modes_2lane);
 	dev_info(dev, "detect sc5336p lane: %d\n",
 		 sc5336p->bus_cfg.bus.mipi_csi2.num_data_lanes);
 
@@ -2095,6 +2144,18 @@ static int sc5336p_probe(struct i2c_client *client,
 	if (ret)
 		goto err_destroy_mutex;
 
+	if (!sc5336p->cam_sw_inf) {
+		sc5336p->cam_sw_inf = cam_sw_init();
+		if (!sc5336p->cam_sw_inf) {
+			ret = -ENOMEM;
+			goto err_free_handler;
+		}
+		cam_sw_clk_init(sc5336p->cam_sw_inf, sc5336p->xvclk,
+				sc5336p->cur_mode->mclk);
+		cam_sw_reset_pin_init(sc5336p->cam_sw_inf, sc5336p->reset_gpio, 0);
+		cam_sw_pwdn_pin_init(sc5336p->cam_sw_inf, sc5336p->pwdn_gpio, 1);
+	}
+
 	ret = __sc5336p_power_on(sc5336p);
 	if (ret)
 		goto err_free_handler;
@@ -2116,14 +2177,6 @@ static int sc5336p_probe(struct i2c_client *client,
 		goto err_power_off;
 #endif
 
-	if (!sc5336p->cam_sw_inf) {
-		sc5336p->cam_sw_inf = cam_sw_init();
-		cam_sw_clk_init(sc5336p->cam_sw_inf, sc5336p->xvclk,
-				sc5336p->cur_mode->mclk);
-		cam_sw_reset_pin_init(sc5336p->cam_sw_inf, sc5336p->reset_gpio, 0);
-		cam_sw_pwdn_pin_init(sc5336p->cam_sw_inf, sc5336p->pwdn_gpio, 1);
-	}
-
 	memset(facing, 0, sizeof(facing));
 	if (strcmp(sc5336p->module_facing, "back") == 0)
 		facing[0] = 'b';
@@ -2141,13 +2194,23 @@ static int sc5336p_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc5336p->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc5336p->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc5336p->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -2158,6 +2221,8 @@ err_free_handler:
 	v4l2_ctrl_handler_free(&sc5336p->ctrl_handler);
 err_destroy_mutex:
 	mutex_destroy(&sc5336p->mutex);
+	if (sc5336p->cam_sw_inf)
+		cam_sw_deinit(sc5336p->cam_sw_inf);
 
 	return ret;
 }
@@ -2176,6 +2241,13 @@ static int sc5336p_remove(struct i2c_client *client)
 
 	cam_sw_deinit(sc5336p->cam_sw_inf);
 
+	if (sc5336p->is_tb_ref_held) {
+		sc5336p->is_tb_ref_held = false;
+		/* Allow __sc5336p_power_off() to run the full teardown. */
+		sc5336p->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
+
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc5336p_power_off(sc5336p);
@@ -2193,9 +2265,10 @@ MODULE_DEVICE_TABLE(of, sc5336p_of_match);
 #endif
 
 static const struct i2c_device_id sc5336p_match_id[] = {
-	{ "smartsens,sc5336p", 0 },
+	{ "sc5336p", 0 },
 	{ },
 };
+MODULE_DEVICE_TABLE(i2c, sc5336p_match_id);
 
 static struct i2c_driver sc5336p_i2c_driver = {
 	.driver = {
@@ -2203,8 +2276,8 @@ static struct i2c_driver sc5336p_i2c_driver = {
 		.pm = &sc5336p_pm_ops,
 		.of_match_table = of_match_ptr(sc5336p_of_match),
 	},
-	.probe		= &sc5336p_probe,
-	.remove		= &sc5336p_remove,
+	.probe		= sc5336p_probe,
+	.remove		= sc5336p_remove,
 	.id_table	= sc5336p_match_id,
 };
 
