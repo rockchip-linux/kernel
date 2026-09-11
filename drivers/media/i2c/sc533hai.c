@@ -7,7 +7,6 @@
  * V0.0X01.0X00 first version.
  */
 
-// #define DEBUG
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -16,7 +15,6 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
@@ -27,22 +25,22 @@
 #include <media/v4l2-subdev.h>
 #include <linux/pinctrl/consumer.h>
 #include "../platform/rockchip/isp/rkisp_tb_helper.h"
-#include <linux/soc/rockchip/rockchip_thunderboot_service.h>
 
 #define DRIVER_VERSION				KERNEL_VERSION(0, 0x01, 0x00)
 
-#ifndef V4L2_CID_DIGITAL_GAIN
-#define V4L2_CID_DIGITAL_GAIN			V4L2_CID_GAIN
-#endif
-
 #define SC533HAI_LANES				2
 
-#define SC533HAI_LINK_FREQ_972M			486000000 // 972Mbps
+#define SC533HAI_LINK_FREQ_972M			486000000	/* 972Mbps */
 
 #define SC533HAI_PIXEL_RATE_486M_10BIT		(SC533HAI_LINK_FREQ_972M * 2 * SC533HAI_LANES / 10)
 
 #define SC533HAI_XVCLK_FREQ			24000000
 
+/*
+ * Same chip-id value as SC635HAI; distinguish sensors via DT compatible
+ * ("smartsens,sc533hai" vs "smartsens,sc635hai") until FAE provides a
+ * unique ID register/value.
+ */
 #define SC533HAI_CHIP_ID			0xce7c
 #define SC533HAI_REG_CHIP_ID			0x3107
 
@@ -63,7 +61,7 @@
 #define SC533HAI_REG_ANA_FINE_GAIN		0x3e09
 
 #define SC533HAI_GAIN_MIN			0x20
-#define SC533HAI_GAIN_MAX			(42230)  //83.79 * 15.75 * 32
+#define SC533HAI_GAIN_MAX			(42230)	/* 83.79 * 15.75 * 32 */
 #define SC533HAI_GAIN_STEP			1
 #define SC533HAI_GAIN_DEFAULT			0x80
 
@@ -73,11 +71,6 @@
 
 #define SC533HAI_SOFTWARE_RESET_REG		0x0103
 
-//group hold
-#define SC533HAI_GROUP_UPDATE_ADDRESS		0x3812
-#define SC533HAI_GROUP_UPDATE_START_DATA	0x00
-#define SC533HAI_GROUP_UPDATE_LAUNCH		0x30
-
 #define SC533HAI_FLIP_MIRROR_REG		0x3221
 #define SC533HAI_FLIP_MASK			0x60
 #define SC533HAI_MIRROR_MASK			0x06
@@ -86,7 +79,6 @@
 
 #define SC533HAI_REG_VALUE_08BIT		1
 #define SC533HAI_REG_VALUE_16BIT		2
-#define SC533HAI_REG_VALUE_24BIT		3
 
 #define OF_CAMERA_PINCTRL_STATE_DEFAULT		"rockchip,camera_default"
 #define OF_CAMERA_PINCTRL_STATE_SLEEP		"rockchip,camera_sleep"
@@ -140,7 +132,6 @@ struct sc533hai {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl	*exposure;
 	struct v4l2_ctrl	*anal_gain;
-	struct v4l2_ctrl	*digi_gain;
 	struct v4l2_ctrl	*hblank;
 	struct v4l2_ctrl	*vblank;
 	struct v4l2_ctrl	*hflip;
@@ -154,11 +145,13 @@ struct sc533hai {
 	const char		*module_facing;
 	const char		*module_name;
 	const char		*len_name;
-	bool			has_init_exp;
 	u32			cur_vts;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
-	struct rk_tb_client     tb_cl;
+	bool			is_regulators_enabled;
+	bool			flip_inited;
 };
 
 #define to_sc533hai(sd) container_of(sd, struct sc533hai, subdev)
@@ -452,7 +445,7 @@ static const struct sc533hai_mode supported_modes[] = {
 			.numerator = 10000,
 			.denominator = 300000,
 		},
-		.exp_def = 0x0080,
+		.exp_def = 0x074b,
 		.hts_def = 0x03c0 * 4,
 		.vts_def = 0x0753,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
@@ -502,9 +495,12 @@ static int sc533hai_write_array(struct i2c_client *client,
 	u32 i;
 	int ret = 0;
 
-	for (i = 0; ret == 0 && regs[i].addr != REG_NULL; i++)
+	for (i = 0; ret == 0 && regs[i].addr != REG_NULL; i++) {
 		ret = sc533hai_write_reg(client, regs[i].addr,
 					SC533HAI_REG_VALUE_08BIT, regs[i].val);
+		if (!ret && regs[i].addr == SC533HAI_SOFTWARE_RESET_REG)
+			usleep_range(1000, 2000);
+	}
 
 	return ret;
 }
@@ -594,6 +590,10 @@ static int sc533hai_set_fmt(struct v4l2_subdev *sd,
 		return -ENOTTY;
 #endif
 	} else {
+		if (sc533hai->streaming) {
+			mutex_unlock(&sc533hai->mutex);
+			return -EBUSY;
+		}
 		sc533hai->cur_mode = mode;
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(sc533hai->hblank, h_blank,
@@ -615,9 +615,10 @@ static int sc533hai_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc533hai *sc533hai = to_sc533hai(sd);
-	const struct sc533hai_mode *mode = sc533hai->cur_mode;
+	const struct sc533hai_mode *mode;
 
 	mutex_lock(&sc533hai->mutex);
+	mode = sc533hai->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -743,7 +744,7 @@ static int sc533hai_get_gain_reg(u32 total_gain, u32 *again, u32 *again_fine,
 		*again_fine = gain_factor * 32 / 2660 / 4;
 		*dgain = 0x00;
 		*dgain_fine = 0x80;
-	} else if (gain_factor < 2390 * 16) {        /* 21.280 ~ 42.560 gain*/
+	} else if (gain_factor < 2660 * 16) {        /* 21.280 ~ 42.560 gain*/
 		*again = 0x87;
 		*again_fine = gain_factor * 32 / 2660 / 8;
 		*dgain = 0x00;
@@ -754,7 +755,7 @@ static int sc533hai_get_gain_reg(u32 total_gain, u32 *again, u32 *again_fine,
 		*dgain = 0x00;
 		*dgain_fine = 0x80;
 	} else if (gain_factor < 2660 * 64) {        /* 83.790 ~ 167.580 gain*/
-		//open dgain begin  max digital gain 4X
+		/* open dgain begin, max digital gain 8X */
 		*again = 0x8f;
 		*again_fine = 0x3f;
 		*dgain = 0x00;
@@ -853,6 +854,8 @@ static long sc533hai_compat_ioctl32(struct v4l2_subdev *sd,
 }
 #endif
 
+static void sc533hai_sync_mirror_flip(struct sc533hai *sc533hai);
+
 static int __sc533hai_start_stream(struct sc533hai *sc533hai)
 {
 	int ret;
@@ -866,6 +869,14 @@ static int __sc533hai_start_stream(struct sc533hai *sc533hai)
 		ret = __v4l2_ctrl_handler_setup(&sc533hai->ctrl_handler);
 		if (ret)
 			return ret;
+	} else if (!sc533hai->flip_inited) {
+		/*
+		 * Thunderboot left the sensor streaming with mirror/flip
+		 * programmed by the bootloader; sync the V4L2 controls
+		 * once from the sensor register in process context.
+		 */
+		sc533hai_sync_mirror_flip(sc533hai);
+		sc533hai->flip_inited = true;
 	}
 
 	return sc533hai_write_reg(sc533hai->client, SC533HAI_REG_CTRL_MODE,
@@ -874,11 +885,12 @@ static int __sc533hai_start_stream(struct sc533hai *sc533hai)
 
 static int __sc533hai_stop_stream(struct sc533hai *sc533hai)
 {
-	sc533hai->has_init_exp = false;
-	if (sc533hai->is_thunderboot) {
-		sc533hai->is_first_streamoff = true;
+	if (sc533hai->is_tb_ref_held) {
+		sc533hai->is_tb_ref_held = false;
 		pm_runtime_put(&sc533hai->client->dev);
 	}
+	if (sc533hai->is_thunderboot)
+		sc533hai->is_first_streamoff = true;
 	return sc533hai_write_reg(sc533hai->client, SC533HAI_REG_CTRL_MODE,
 				 SC533HAI_REG_VALUE_08BIT, SC533HAI_MODE_SW_STANDBY);
 }
@@ -898,11 +910,29 @@ static int sc533hai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc533hai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc533hai->is_thunderboot = false;
-			__sc533hai_power_on(sc533hai);
+			ret = __sc533hai_power_on(sc533hai);
+			if (ret) {
+				sc533hai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			sc533hai->is_thunderboot_ng = true;
 		}
-		ret = pm_runtime_get_sync(&client->dev);
+		ret = pm_runtime_resume_and_get(&client->dev);
 		if (ret < 0) {
-			pm_runtime_put_noidle(&client->dev);
+			if (sc533hai->is_thunderboot_ng) {
+				sc533hai->is_thunderboot_ng = false;
+				sc533hai->is_thunderboot = true;
+				clk_disable_unprepare(sc533hai->xvclk);
+				if (!IS_ERR(sc533hai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc533hai->pwdn_gpio, 0);
+				if (!IS_ERR(sc533hai->reset_gpio))
+					gpiod_set_value_cansleep(sc533hai->reset_gpio, 0);
+				if (sc533hai->is_regulators_enabled) {
+					regulator_bulk_disable(sc533hai_NUM_SUPPLIES,
+							       sc533hai->supplies);
+					sc533hai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 
@@ -945,16 +975,16 @@ static int sc533hai_s_power(struct v4l2_subdev *sd, int on)
 		}
 
 		if (!sc533hai->is_thunderboot) {
-			ret |= sc533hai_write_reg(sc533hai->client,
-						 SC533HAI_SOFTWARE_RESET_REG,
-						 SC533HAI_REG_VALUE_08BIT,
-						 0x01);
+			ret = sc533hai_write_reg(sc533hai->client,
+						SC533HAI_SOFTWARE_RESET_REG,
+						SC533HAI_REG_VALUE_08BIT,
+						0x01);
 			if (ret) {
 				v4l2_err(sd, "could not set soft rst registers\n");
 				pm_runtime_put_noidle(&client->dev);
 				goto unlock_and_return;
 			}
-			usleep_range(100, 200);
+			usleep_range(1000, 2000);
 		}
 
 		sc533hai->power_on = true;
@@ -982,7 +1012,8 @@ static int __sc533hai_power_on(struct sc533hai *sc533hai)
 	}
 	ret = clk_set_rate(sc533hai->xvclk, SC533HAI_XVCLK_FREQ);
 	if (ret < 0)
-		dev_warn(dev, "Failed to set xvclk rate (27MHz)\n");
+		dev_warn(dev, "Failed to set xvclk rate (%dHz)\n",
+			 SC533HAI_XVCLK_FREQ);
 	if (clk_get_rate(sc533hai->xvclk) != SC533HAI_XVCLK_FREQ)
 		dev_warn(dev, "xvclk mismatched, modes are based on 24MHz\n");
 	ret = clk_prepare_enable(sc533hai->xvclk);
@@ -1002,6 +1033,7 @@ static int __sc533hai_power_on(struct sc533hai *sc533hai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc533hai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc533hai->reset_gpio))
 		gpiod_set_value_cansleep(sc533hai->reset_gpio, 1);
@@ -1025,18 +1057,19 @@ static void __sc533hai_power_off(struct sc533hai *sc533hai)
 	struct device *dev = &sc533hai->client->dev;
 
 	clk_disable_unprepare(sc533hai->xvclk);
+	if (sc533hai->is_thunderboot_ng) {
+		sc533hai->is_thunderboot_ng = false;
+		clk_disable_unprepare(sc533hai->xvclk);
+	}
 	if (sc533hai->is_thunderboot) {
-		if (sc533hai->is_first_streamoff) {
-			sc533hai->is_thunderboot = false;
-			sc533hai->is_first_streamoff = false;
-		} else {
+		if (!sc533hai->is_first_streamoff)
 			return;
-		}
+		sc533hai->is_thunderboot = false;
+		sc533hai->is_first_streamoff = false;
 	}
 
 	if (!IS_ERR(sc533hai->pwdn_gpio))
 		gpiod_set_value_cansleep(sc533hai->pwdn_gpio, 0);
-	clk_disable_unprepare(sc533hai->xvclk);
 	if (!IS_ERR(sc533hai->reset_gpio))
 		gpiod_set_value_cansleep(sc533hai->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc533hai->pins_sleep)) {
@@ -1045,7 +1078,10 @@ static void __sc533hai_power_off(struct sc533hai *sc533hai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(sc533hai_NUM_SUPPLIES, sc533hai->supplies);
+	if (sc533hai->is_regulators_enabled) {
+		regulator_bulk_disable(sc533hai_NUM_SUPPLIES, sc533hai->supplies);
+		sc533hai->is_regulators_enabled = false;
+	}
 }
 
 static int sc533hai_runtime_resume(struct device *dev)
@@ -1148,8 +1184,8 @@ static void sc533hai_modify_fps_info(struct sc533hai *sc533hai)
 {
 	const struct sc533hai_mode *mode = sc533hai->cur_mode;
 
-	sc533hai->cur_fps.denominator = mode->max_fps.denominator * sc533hai->cur_vts /
-				       mode->vts_def;
+	sc533hai->cur_fps.denominator = mode->max_fps.denominator * mode->vts_def /
+				       sc533hai->cur_vts;
 }
 static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -1161,8 +1197,8 @@ static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret = 0;
 	u32 vts_l = 0, vts_h = 0;
 	u32 val = 0, vts = 0;
-	u64 delay_time = 0;
 	u32 cur_fps = 0;
+	bool restore_vts;
 	u32 def_fps = 0;
 	u32 denominator = 0;
 	u32 numerator = 0;
@@ -1179,7 +1215,8 @@ static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	ret = pm_runtime_get_if_in_use(&client->dev);
+	if (ret <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1234,8 +1271,7 @@ static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 					 SC533HAI_REG_VALUE_08BIT,
 					 vts & 0xff);
 		sc533hai->cur_vts = vts;
-		if (sc533hai->cur_vts != sc533hai->cur_mode->vts_def)
-			sc533hai_modify_fps_info(sc533hai);
+		sc533hai_modify_fps_info(sc533hai);
 		break;
 	case V4L2_CID_HFLIP:
 		ret = sc533hai_read_reg(sc533hai->client, SC533HAI_FLIP_MIRROR_REG,
@@ -1257,30 +1293,45 @@ static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		ret = sc533hai_read_reg(sc533hai->client, SC533HAI_REG_VTS_H,
 				       SC533HAI_REG_VALUE_08BIT, &vts_h);
-		ret |= sc533hai_read_reg(sc533hai->client, SC533HAI_REG_VTS_L,
+		if (ret)
+			break;
+		ret = sc533hai_read_reg(sc533hai->client, SC533HAI_REG_VTS_L,
 				       SC533HAI_REG_VALUE_08BIT, &vts_l);
-		sc533hai->cur_vts = (vts_h << 8) | vts_l;
+		if (ret)
+			break;
+		sc533hai->cur_vts = ((vts_h & 0x7f) << 8) | vts_l;
 		denominator = sc533hai->cur_mode->max_fps.denominator;
 		numerator = sc533hai->cur_mode->max_fps.numerator;
 		def_fps = denominator / numerator;
 		if (sc533hai->cur_vts == 0) {
 			dev_err(&client->dev, "cur vts is zero\n");
-			return -EINVAL;
+			ret = -EINVAL;
+			break;
 		}
-		cur_fps = def_fps * sc533hai->cur_mode->vts_def / sc533hai->cur_vts;
-		if (cur_fps > 25) {
-			vts = def_fps * sc533hai->cur_mode->vts_def / 25;
-			ret = sc533hai_write_reg(sc533hai->client,
-						SC533HAI_REG_VTS_H,
-						SC533HAI_REG_VALUE_08BIT,
-						(vts >> 8) & 0x7f);
-			ret |= sc533hai_write_reg(sc533hai->client,
-						SC533HAI_REG_VTS_L,
-						SC533HAI_REG_VALUE_08BIT,
-						vts & 0xff);
-			delay_time = 1000000 / 25;//one frame interval
-			delay_time *= 2;
-			usleep_range(delay_time, delay_time + 1000);
+		/*
+		 * While streaming, the frame rate needs to be lowered to
+		 * 25fps around the flip register update, otherwise the
+		 * flip does not take effect properly (sensor-side
+		 * limitation). Skip it when the sensor is not streaming.
+		 */
+		restore_vts = false;
+		if (sc533hai->streaming) {
+			cur_fps = def_fps * sc533hai->cur_mode->vts_def /
+				  sc533hai->cur_vts;
+			if (cur_fps > 25) {
+				vts = def_fps * sc533hai->cur_mode->vts_def / 25;
+				ret = sc533hai_write_reg(sc533hai->client,
+							SC533HAI_REG_VTS_H,
+							SC533HAI_REG_VALUE_08BIT,
+							(vts >> 8) & 0x7f);
+				ret |= sc533hai_write_reg(sc533hai->client,
+							 SC533HAI_REG_VTS_L,
+							 SC533HAI_REG_VALUE_08BIT,
+							 vts & 0xff);
+				/* Two frame intervals at 25fps (~80ms). */
+				msleep(80);
+				restore_vts = true;
+			}
 		}
 
 		if (ctrl->val)
@@ -1292,17 +1343,17 @@ static int sc533hai_set_ctrl(struct v4l2_ctrl *ctrl)
 					 SC533HAI_FLIP_MIRROR_REG,
 					 SC533HAI_REG_VALUE_08BIT,
 					 val);
-		if (cur_fps > 25) {
-			usleep_range(delay_time, delay_time + 1000);
+		if (restore_vts) {
+			msleep(80);
 			vts = sc533hai->cur_vts;
-			ret = sc533hai_write_reg(sc533hai->client,
-						SC533HAI_REG_VTS_H,
-						SC533HAI_REG_VALUE_08BIT,
-						(vts >> 8) & 0x7f);
 			ret |= sc533hai_write_reg(sc533hai->client,
-						SC533HAI_REG_VTS_L,
-						SC533HAI_REG_VALUE_08BIT,
-						vts & 0xff);
+						 SC533HAI_REG_VTS_H,
+						 SC533HAI_REG_VALUE_08BIT,
+						 (vts >> 8) & 0x7f);
+			ret |= sc533hai_write_reg(sc533hai->client,
+						 SC533HAI_REG_VTS_L,
+						 SC533HAI_REG_VALUE_08BIT,
+						 vts & 0xff);
 		}
 		break;
 	default:
@@ -1377,7 +1428,6 @@ static int sc533hai_initialize_controls(struct sc533hai *sc533hai)
 		goto err_free_handler;
 	}
 	sc533hai->subdev.ctrl_handler = handler;
-	sc533hai->has_init_exp = false;
 	sc533hai->cur_fps = mode->max_fps;
 
 	return 0;
@@ -1401,12 +1451,15 @@ static int sc533hai_check_sensor_id(struct sc533hai *sc533hai,
 
 	ret = sc533hai_read_reg(client, SC533HAI_REG_CHIP_ID,
 			       SC533HAI_REG_VALUE_16BIT, &id);
+	if (ret)
+		return ret;
+
 	if (id != SC533HAI_CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
+		dev_err(dev, "Unexpected sensor id(%06x)\n", id);
 		return -ENODEV;
 	}
 
-	dev_info(dev, "Detected SC%06x sensor\n", SC533HAI_CHIP_ID);
+	dev_info(dev, "Detected sensor id 0x%06x (SC533HAI)\n", id);
 
 	return 0;
 }
@@ -1423,23 +1476,29 @@ static int sc533hai_configure_regulators(struct sc533hai *sc533hai)
 				       sc533hai->supplies);
 }
 
-static void sc533hai_get_real_mirror_flip(void *data)
+/*
+ * Sync H/V flip controls from the sensor register. Called from
+ * start_stream in process context after the sensor is powered;
+ * do not use the thunderboot mailbox callback (hardirq) path.
+ */
+static void sc533hai_sync_mirror_flip(struct sc533hai *sc533hai)
 {
-	int val = 0, ret = 0;
-	bool hflip_def = 0, vflip_def = 0;
-	struct sc533hai *sc533hai = (struct sc533hai *)data;
+	u32 val = 0;
+	int ret;
 	struct device *dev = &sc533hai->client->dev;
 
 	ret = sc533hai_read_reg(sc533hai->client, SC533HAI_FLIP_MIRROR_REG,
 			       SC533HAI_REG_VALUE_08BIT, &val);
-	if (ret)
-		dev_err(dev, "read mirror flip failed ret: 0x%x\n", ret);
-	dev_info(dev, "get mirror flip val: 0x%x\n", val);
+	if (ret) {
+		dev_err(dev, "read mirror flip failed ret: %d\n", ret);
+		return;
+	}
+	dev_dbg(dev, "sync mirror flip val: 0x%x\n", val);
 
-	hflip_def = ((val & SC533HAI_MIRROR_MASK) == SC533HAI_MIRROR_MASK) ? true : false;
-	vflip_def = ((val & SC533HAI_FLIP_MASK) == SC533HAI_FLIP_MASK) ? true : false;
-	v4l2_ctrl_s_ctrl(sc533hai->hflip, hflip_def);
-	v4l2_ctrl_s_ctrl(sc533hai->vflip, vflip_def);
+	__v4l2_ctrl_s_ctrl(sc533hai->hflip,
+			   !!(val & SC533HAI_MIRROR_MASK));
+	__v4l2_ctrl_s_ctrl(sc533hai->vflip,
+			   !!(val & SC533HAI_FLIP_MASK));
 }
 
 static int sc533hai_probe(struct i2c_client *client,
@@ -1452,7 +1511,7 @@ static int sc533hai_probe(struct i2c_client *client,
 	char facing[2];
 	int ret;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -1467,11 +1526,14 @@ static int sc533hai_probe(struct i2c_client *client,
 				       &sc533hai->module_facing);
 	ret |= of_property_read_string(node, RKMODULE_CAMERA_MODULE_NAME,
 				       &sc533hai->module_name);
-	ret |= of_property_read_string(node, RKMODULE_CAMERA_LENS_NAME,
-				       &sc533hai->len_name);
+	/* lens name is optional; default empty to avoid NULL strscpy */
+	sc533hai->len_name = "";
+	if (of_property_read_string(node, RKMODULE_CAMERA_LENS_NAME,
+				    &sc533hai->len_name))
+		dev_dbg(dev, "could not get lens name\n");
 	if (ret) {
 		dev_err(dev, "could not get module information!\n");
-		return -EINVAL;
+		return ret;
 	}
 
 	sc533hai->is_thunderboot = IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_THUNDER_BOOT_ISP);
@@ -1481,8 +1543,9 @@ static int sc533hai_probe(struct i2c_client *client,
 
 	sc533hai->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc533hai->xvclk)) {
+		ret = PTR_ERR(sc533hai->xvclk);
 		dev_err(dev, "Failed to get xvclk\n");
-		return -EINVAL;
+		return ret;
 	}
 
 	if (sc533hai->is_thunderboot) {
@@ -1534,13 +1597,6 @@ static int sc533hai_probe(struct i2c_client *client,
 	if (ret)
 		goto err_destroy_mutex;
 
-	if (sc533hai->is_thunderboot) {
-		sc533hai->tb_cl.data = sc533hai;
-		sc533hai->tb_cl.cb = sc533hai_get_real_mirror_flip;
-	}
-	if (sc533hai->is_thunderboot && sc533hai->tb_cl.cb)
-		rk_tb_client_register_cb(&sc533hai->tb_cl);
-
 	ret = __sc533hai_power_on(sc533hai);
 	if (ret)
 		goto err_free_handler;
@@ -1579,13 +1635,24 @@ static int sc533hai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc533hai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc533hai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_pm;
+		}
+		sc533hai->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_pm:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -1612,6 +1679,13 @@ static int sc533hai_remove(struct i2c_client *client)
 	v4l2_ctrl_handler_free(&sc533hai->ctrl_handler);
 	mutex_destroy(&sc533hai->mutex);
 
+
+	if (sc533hai->is_tb_ref_held) {
+		sc533hai->is_tb_ref_held = false;
+		/* Allow __sc533hai_power_off() to run the full teardown. */
+		sc533hai->is_thunderboot = false;
+		pm_runtime_put(&client->dev);
+	}
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc533hai_power_off(sc533hai);
@@ -1632,6 +1706,7 @@ static const struct i2c_device_id sc533hai_match_id[] = {
 	{ "smartsens,sc533hai", 0 },
 	{ },
 };
+MODULE_DEVICE_TABLE(i2c, sc533hai_match_id);
 
 static struct i2c_driver sc533hai_i2c_driver = {
 	.driver = {
@@ -1662,4 +1737,5 @@ device_initcall_sync(sensor_mod_init);
 module_exit(sensor_mod_exit);
 
 MODULE_DESCRIPTION("smartsens sc533hai sensor driver");
+MODULE_AUTHOR("Zefa Chen <zefa.chen@rock-chips.com>");
 MODULE_LICENSE("GPL");
