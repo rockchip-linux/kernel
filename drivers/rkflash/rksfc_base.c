@@ -36,6 +36,7 @@ struct rksfc_info {
 	struct gpio_desc **cs_gpiods;
 	int num_cs_gpios;
 	bool sclk_x2_bypass;
+	u16 version;
 };
 
 static struct rksfc_info g_sfc_info;
@@ -44,7 +45,7 @@ static struct completion sfc_irq_complete;
 
 static int rksfc_clk_set_rate(struct rksfc_info *sfc, unsigned long speed)
 {
-	if (sfc_get_version() < SFC_VER_8 || sfc->sclk_x2_bypass)
+	if (g_sfc_info.version < SFC_VER_8 || sfc->sclk_x2_bypass)
 		return clk_set_rate(sfc->clk, speed);
 	else
 		return clk_set_rate(sfc->clk, speed * 2);
@@ -52,7 +53,7 @@ static int rksfc_clk_set_rate(struct rksfc_info *sfc, unsigned long speed)
 
 static unsigned long rksfc_clk_get_rate(struct rksfc_info *sfc)
 {
-	if (sfc_get_version() < SFC_VER_8 || sfc->sclk_x2_bypass)
+	if (g_sfc_info.version < SFC_VER_8 || sfc->sclk_x2_bypass)
 		return clk_get_rate(sfc->clk);
 	else
 		return clk_get_rate(sfc->clk) / 2;
@@ -222,7 +223,7 @@ static void rksfc_delay_lines_tuning(u8 cs)
 	if (g_sfc_info.dll_cells[cs]) {
 		dev_info(g_sfc_dev, "cs%d: %d %d %d dll training success in %luMHz max_cells=%u sfc_ver=%d\n",
 			 cs, left, right, g_sfc_info.dll_cells[cs], g_sfc_info.clk_rate / 1000000,
-			 sfc_get_max_dll_cells(), sfc_get_version());
+			 sfc_get_max_dll_cells(), g_sfc_info.version);
 		sfc_set_delay_lines((u16)g_sfc_info.dll_cells[cs], cs);
 	} else {
 		dev_err(g_sfc_dev, "cs%d: %d %d dll training failed in %luMHz, reduce the frequency\n",
@@ -292,6 +293,9 @@ static int rksfc_probe(struct platform_device *pdev)
 
 	sfc_init(g_sfc_info.reg_base);
 	rksfc_irq_init();
+	g_sfc_info.version = sfc_get_version();
+	if (g_sfc_info.version == SFC_VER_9)
+		g_sfc_info.version = SFC_VER_6;
 
 	if (!g_sfc_info.clk_rate)
 		g_sfc_info.clk_rate = rksfc_clk_get_rate(&g_sfc_info);
@@ -304,14 +308,14 @@ static int rksfc_probe(struct platform_device *pdev)
 	}
 	g_sfc_info.clk_rate = rksfc_clk_get_rate(&g_sfc_info);
 	dev_info(&pdev->dev, "clk rate = %luHz\n", g_sfc_info.clk_rate);
-	if (sfc_get_version() >= SFC_VER_4 && g_sfc_info.clk_rate > RKSFC_DLL_THRESHOLD_RATE)
+	if (g_sfc_info.version >= SFC_VER_4 && g_sfc_info.clk_rate > RKSFC_DLL_THRESHOLD_RATE)
 		rksfc_delay_lines_tuning(0);
-	else if (sfc_get_version() >= SFC_VER_4)
+	else if (g_sfc_info.version >= SFC_VER_4)
 		sfc_set_delay_lines(0, 0);
 #ifdef CONFIG_RK_SPI_FLASH_AUTO_MERGE
-	if (sfc_get_version() >= SFC_VER_4 && g_sfc_info.clk_rate > RKSFC_DLL_THRESHOLD_RATE)
+	if (g_sfc_info.version >= SFC_VER_4 && g_sfc_info.clk_rate > RKSFC_DLL_THRESHOLD_RATE)
 		rksfc_delay_lines_tuning(1);
-	else if (sfc_get_version() >= SFC_VER_4)
+	else if (g_sfc_info.version >= SFC_VER_4)
 		sfc_set_delay_lines(0, 1);
 #endif
 
