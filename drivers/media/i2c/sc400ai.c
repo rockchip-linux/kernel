@@ -4,8 +4,7 @@
  *
  * Copyright (C) 2023 Rockchip Electronics Co., Ltd.
  *
- * V0.0X01.0X01 first implement, support hdr.
- * V0.0X01.0X01 add power on function.
+ * V0.0X01.0X01 first implement, support hdr and power on function.
  * V0.0X01.0X02 fix mclk issue when probe multiple camera.
  * V0.0X01.0X03 fix gain range.
  * V0.0X01.0X04 add enum_frame_interval function.
@@ -13,8 +12,6 @@
  * V0.0X01.0X06 support thunder boot function.
  * V0.0X01.0X07 support HDR2 function.
  */
-
-// #define DEBUG
 
 #include <linux/clk.h>
 #include <linux/device.h>
@@ -26,6 +23,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 #include <linux/slab.h>
+#include <linux/math64.h>
 #include <linux/version.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -46,15 +44,12 @@
 
 #define SC400AI_BITS_PER_SAMPLE		10
 
-#define SC400AI_LINK_FREQ_315		((s64)157500000)// 315Mbps
-#define SC400AI_LINK_FREQ_630		((s64)315000000)// 630Mbps
-#define SC400AI_LINK_FREQ_1080		((s64)540000000)// 1080Mbps
+#define SC400AI_LINK_FREQ_315		((s64)157500000)	/* 315Mbps */
+#define SC400AI_LINK_FREQ_630		((s64)315000000)	/* 630Mbps */
 
 #define PIXEL_RATE_WITH_315M_10BIT	(SC400AI_LINK_FREQ_315 * 2 * \
 					4 / SC400AI_BITS_PER_SAMPLE)
 #define PIXEL_RATE_WITH_630M_10BIT	(SC400AI_LINK_FREQ_630 * 2 * \
-					2 / SC400AI_BITS_PER_SAMPLE)
-#define PIXEL_RATE_WITH_1080M_10BIT	(SC400AI_LINK_FREQ_1080 * 2 * \
 					2 / SC400AI_BITS_PER_SAMPLE)
 
 #define PIXEL_RATE_WITH_MAX		(SC400AI_LINK_FREQ_630 * 2 * \
@@ -69,8 +64,8 @@
 #define SC400AI_MODE_SW_STANDBY		0x0
 #define SC400AI_MODE_STREAMING		BIT(0)
 
-#define	SC400AI_EXPOSURE_MIN		3	// Half line exposure time
-#define	SC400AI_EXPOSURE_STEP		1	// Half line exposure time
+#define	SC400AI_EXPOSURE_MIN		3	/* half line exposure time */
+#define	SC400AI_EXPOSURE_STEP		1	/* half line exposure time */
 
 /* HDR long exposure time */
 #define SC400AI_REG_EXPOSURE_H		0x3e00
@@ -80,14 +75,15 @@
 #define SC400AI_REG_SEXPOSURE_M		0x3e04
 #define SC400AI_REG_SEXPOSURE_L		0x3e05
 
-#define SC400AI_HDR_EXPOSURE_MIN	5	// Half line exposure time
-#define SC400AI_HDR_EXPOSURE_STEP	4	// Half line exposure time
+#define SC400AI_HDR_EXPOSURE_MIN	5	/* half line exposure time */
+#define SC400AI_HDR_EXPOSURE_STEP	4	/* half line exposure time */
 
 #define SC400AI_VTS_MAX			0x7fff
 
-#define SC400AI_MAX_LONG_EXPOSURE	5627	// 2*{16’h320e,16’h320f} -
-						// 2*{16’h3e23,16’h3e24} - ‘d13
-#define SC400AI_MAX_SHORT_EXPOSURE	350	// 2*{16’h3e23,16’h3e24} - ‘d10
+/*
+ * 2*{16'h3e23,16'h3e24} - 10
+ */
+#define SC400AI_MAX_SHORT_EXPOSURE	350
 
 /* Linear / HDR long exposure */
 #define SC400AI_REG_DIG_GAIN		0x3e06
@@ -102,7 +98,7 @@
 #define SC400AI_REG_SANA_FINE_GAIN	0x3e13
 
 #define SC400AI_GAIN_MIN		0x0040
-#define SC400AI_GAIN_MAX		(24 * 32 * 64)    //23.32*31.75*64
+#define SC400AI_GAIN_MAX		(24 * 32 * 64)    /* 23.32*31.75*64 */
 #define SC400AI_GAIN_STEP		1
 #define SC400AI_GAIN_DEFAULT		0x0800
 
@@ -118,9 +114,9 @@
 #define SC400AI_REG_HIGH_TEMP_H		0x3974
 #define SC400AI_REG_HIGH_TEMP_L		0x3975
 
-/* test parttern */
+/* test pattern */
 #define SC400AI_REG_TEST_PATTERN	0x4501
-#define SC400AI_TEST_PATTERN_BIT_MASK	BIT(3)	//testpattern , bit 3 to enable
+#define SC400AI_TEST_PATTERN_BIT_MASK	BIT(3)	/* test pattern, bit 3 to enable */
 
 /* VTS reg */
 #define SC400AI_REG_VTS_H		0x320e
@@ -175,6 +171,7 @@ struct sc400ai_mode {
 	const struct regval *reg_list;
 	u32 hdr_mode;
 	u32 mipi_freq_idx;
+	u32 lane_num;
 	u32 vc[PAD_MAX];
 };
 
@@ -205,7 +202,6 @@ struct sc400ai {
 	bool			streaming;
 	bool			power_on;
 	unsigned int		lane_num;
-	unsigned int		cfg_num;
 	const struct sc400ai_mode *cur_mode;
 	u32			module_index;
 	const char		*module_facing;
@@ -214,6 +210,9 @@ struct sc400ai {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
+	bool			is_regulators_enabled;
 	bool			is_first_streamoff;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
 };
@@ -221,7 +220,7 @@ struct sc400ai {
 #define to_sc400ai(sd) container_of(sd, struct sc400ai, subdev)
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  */
 static const struct regval sc400ai_global_regs[] = {
 	{REG_NULL, 0x00},
@@ -352,7 +351,7 @@ static const struct regval sc400ai_linear_10_2560x1440_2lane_regs[] = {
 	{0x3209, 0x00},
 	{0x320a, 0x05},
 	{0x320b, 0xa0},
-	{0x320e, 0x05},	// 1500
+	{0x320e, 0x05},	/* 1500 */
 	{0x320f, 0xdc},
 	{0x3214, 0x11},
 	{0x3215, 0x11},
@@ -447,152 +446,7 @@ static const struct regval sc400ai_linear_10_2560x1440_2lane_regs[] = {
 	{0x57a8, 0xd0},
 	{0x36e9, 0x14},
 	{0x36f9, 0x14},
-	//{0x0100, 0x01},
-	{REG_NULL, 0x00},
-};
-
-/*
- * Xclk 27Mhz
- * max_framerate 25fps
- * mipi_datarate per lane 1080Mbps, 2lane
- * hdrx2
- * line time  = 1 / (fps * frame_len) = 1 / (25 * 0x5dc) = 2.666us
- */
-// cleaned_0x78_SC400AI_MIPI_27Minput_2lane_1080Mbps_10bit_2560x1440_25fps_SHDR.ini
-static const struct regval __maybe_unused sc400ai_hdr_10_2560x1440_2lane_regs[] = {
-	{0x0103, 0x01},
-	{0x0100, 0x00},
-	{0x36e9, 0x80},
-	{0x36f9, 0x80},
-	{0x3018, 0x3a},
-	{0x3019, 0x0c},
-	{0x301c, 0x78},
-	{0x301f, 0x78},
-	{0x3106, 0x01},
-	{0x3208, 0x0a},
-	{0x3209, 0x00},
-	{0x320a, 0x05},
-	{0x320b, 0xa0},
-	{0x320c, 0x05},
-	{0x320d, 0xa0},
-	// {0x320e, 0x0b},	// 3000
-	// {0x320f, 0xb8},
-	{0x320e, 0x0c},	// 3084
-	{0x320f, 0x0e},
-	// {0x320e, 0x07},	// 1800
-	// {0x320f, 0x08},
-	{0x3214, 0x11},
-	{0x3215, 0x11},
-	{0x3220, 0x53},
-	{0x3223, 0x80},
-	{0x3250, 0xff},
-	{0x3253, 0x08},
-	{0x3274, 0x01},
-	{0x3301, 0x08},
-	{0x3302, 0x18},
-	{0x3303, 0x10},
-	{0x3304, 0x70},
-	{0x3306, 0x40},
-	{0x3308, 0x10},
-	{0x3309, 0x70},
-	{0x330b, 0xb0},
-	{0x330d, 0x20},
-	{0x330e, 0x20},
-	{0x330f, 0x04},
-	{0x3310, 0x02},
-	{0x331c, 0x08},
-	{0x331e, 0x61},
-	{0x331f, 0x61},
-	{0x3320, 0x0f},
-	{0x3333, 0x10},
-	{0x334c, 0x10},
-	{0x3356, 0x0f},
-	{0x3364, 0x17},
-	{0x338e, 0xfd},
-	{0x3390, 0x08},
-	{0x3391, 0x18},
-	{0x3392, 0x38},
-	{0x3393, 0x08},
-	{0x3394, 0x10},
-	{0x3395, 0x20},
-	{0x3396, 0x08},
-	{0x3397, 0x18},
-	{0x3398, 0x38},
-	{0x3399, 0x08},
-	{0x339a, 0x10},
-	{0x339b, 0x20},
-	{0x339c, 0x20},
-	{0x33ac, 0x15},
-	{0x33ae, 0x1f},
-	{0x33af, 0x1f},
-	{0x3415, 0x42},
-	{0x360f, 0x01},
-	{0x3620, 0x08},
-	{0x3637, 0x4a},
-	{0x363a, 0x12},
-	{0x3651, 0x7f},	/* mipi hs driver strength, default:0x7d*/
-	{0x3670, 0x0a},
-	{0x3671, 0x07},
-	{0x3672, 0x07},
-	{0x3673, 0x57},
-	{0x3674, 0x74},
-	{0x3675, 0x78},
-	{0x3676, 0x7a},
-	{0x367a, 0x48},
-	{0x367b, 0x58},
-	{0x367c, 0x58},
-	{0x367d, 0x78},
-	{0x3690, 0x45},
-	{0x3691, 0x35},
-	{0x3692, 0x36},
-	{0x369c, 0x40},
-	{0x369d, 0x48},
-	{0x36ea, 0x36},
-	{0x36eb, 0x0c},
-	{0x36ec, 0x0c},
-	{0x36ed, 0x14},
-	{0x36fa, 0x36},
-	{0x36fb, 0x04},
-	{0x36fc, 0x00},
-	{0x36fd, 0x14},
-	{0x3908, 0x41},
-	{0x391f, 0x10},
-	{0x396c, 0x0e},
-	{0x3e00, 0x01},
-	{0x3e01, 0x5e},
-	{0x3e02, 0x00},
-	{0x3e03, 0x0b},
-	{0x3e04, 0x15},
-	{0x3e05, 0xe0},
-	{0x3e06, 0x00},
-	{0x3e07, 0x80},
-	{0x3e08, 0x03},
-	{0x3e09, 0x40},
-	{0x3e10, 0x00},
-	{0x3e11, 0x80},
-	{0x3e12, 0x03},
-	{0x3e13, 0x40},
-	{0x3e1b, 0x2a},
-	{0x3e23, 0x00},
-	{0x3e24, 0xb4},
-	{0x440e, 0x02},
-	{0x4509, 0x30},
-	{0x4816, 0x71},
-	{0x4819, 0x0d},
-	{0x481b, 0x07},
-	{0x481d, 0x1d},
-	{0x481f, 0x06},
-	{0x4821, 0x0c},
-	{0x4823, 0x07},
-	{0x4825, 0x06},
-	{0x4827, 0x06},
-	{0x4829, 0x0b},
-	{0x5001, 0x44},
-	{0x5011, 0x80},
-	{0x57a8, 0xd0},
-	{0x36e9, 0x24},
-	{0x36f9, 0x20},
-	//{0x0100, 0x01},
+	/* {0x0100, 0x01}, */
 	{REG_NULL, 0x00},
 };
 
@@ -724,9 +578,10 @@ static const struct regval sc400ai_hdr_15fps_10_2560x1440_2lane_regs[] = {
 	{0x57a8, 0xd0},
 	{0x36e9, 0x44},
 	{0x36f9, 0x44},
-	// {0x0100, 0x01},
+	/* {0x0100, 0x01}, */
 	{REG_NULL, 0x00},
 };
+
 static const struct sc400ai_mode supported_modes[] = {
 	{
 		.width = 2560,
@@ -742,6 +597,7 @@ static const struct sc400ai_mode supported_modes[] = {
 		.reg_list = sc400ai_linear_10_2560x1440_4lane_regs,
 		.hdr_mode = NO_HDR,
 		.mipi_freq_idx = 0,
+		.lane_num = 4,
 		.bpp = 10,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
 	},
@@ -759,10 +615,11 @@ static const struct sc400ai_mode supported_modes[] = {
 		.reg_list = sc400ai_linear_10_2560x1440_2lane_regs,
 		.hdr_mode = NO_HDR,
 		.mipi_freq_idx = 1,
+		.lane_num = 2,
 		.bpp = 10,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
 	},
-	// 630Mbps 15fps 2lane hdr
+	/* 630Mbps 15fps 2lane hdr */
 	{
 		.width = 2560,
 		.height = 1440,
@@ -776,19 +633,19 @@ static const struct sc400ai_mode supported_modes[] = {
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.reg_list = sc400ai_hdr_15fps_10_2560x1440_2lane_regs,
 		.mipi_freq_idx = 1,
+		.lane_num = 2,
 		.bpp = 10,
 		.hdr_mode = HDR_X2,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,//L->csi wr0
+		.vc[PAD1] = V4L2_MBUS_CSI2_CHANNEL_0,	/* L->csi wr0 */
 		.vc[PAD2] = V4L2_MBUS_CSI2_CHANNEL_1,
-		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,//M->csi wr2
+		.vc[PAD3] = V4L2_MBUS_CSI2_CHANNEL_1,	/* M->csi wr2 */
 	},
 };
 
 static const s64 link_freq_menu_items[] = {
 	SC400AI_LINK_FREQ_315,
 	SC400AI_LINK_FREQ_630,
-	SC400AI_LINK_FREQ_1080,
 };
 
 static const char * const sc400ai_test_pattern_menu[] = {
@@ -867,7 +724,7 @@ static int sc400ai_read_reg(struct i2c_client *client, u16 reg, unsigned int len
 
 	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
 	if (ret != ARRAY_SIZE(msgs)) {
-		dev_info(&client->dev, "%s: ret = %d\n", __func__, ret);
+		dev_err(&client->dev, "%s: ret = %d\n", __func__, ret);
 		return -EIO;
 	}
 
@@ -914,42 +771,42 @@ static int sc400ai_set_gain_reg(struct sc400ai *sc400ai, u32 gain, int mode)
 	else if (gain > SC400AI_GAIN_MAX * 16)
 		gain = SC400AI_GAIN_MAX * 16;
 
-	if (gain < 1504) {	// start again,1.469 * 1024
+	if (gain < 1504) {	/* start again, 1.469 * 1024 */
 		Dcg_gainx100 = 1000;
 		Coarse_gain = 1;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x03;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain <= 3008) {	// 2.938 * 1024
+	} else if (gain <= 3008) {	/* 2.938 * 1024 */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 1;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x23;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain <= 6017) {	// 5.876 * 1024
+	} else if (gain <= 6017) {	/* 5.876 * 1024 */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 2;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x27;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain <= 12034) {	// 11.752 * 1024
+	} else if (gain <= 12034) {	/* 11.752 * 1024 */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 4;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x2f;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain <= 23879) {	// 23.320 * 1024 // end again
+	} else if (gain <= 23879) {	/* 23.320 * 1024, end again */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 8;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x3f;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 23879 * 2) {         // start dgain
+	} else if (gain < 23879 * 2) {	/* start dgain */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 8;
 		DIG_gain = 1;
@@ -981,7 +838,11 @@ static int sc400ai_set_gain_reg(struct sc400ai *sc400ai, u32 gain, int mode)
 		Coarse_gain_reg = 0x3f;
 		DIG_gain_reg = 0x7;
 		ANA_Fine_gain_reg = 0x7f;
-	} else if (gain <= 782466) {
+	} else {
+		/*
+		 * gain is clamped to SC400AI_GAIN_MAX * 16 (786432),
+		 * this is the last digain step: 23879 * 16 ~ 786432
+		 */
 		Dcg_gainx100 = 1469;
 		Coarse_gain = 8;
 		DIG_gain = 16;
@@ -1001,12 +862,7 @@ static int sc400ai_set_gain_reg(struct sc400ai *sc400ai, u32 gain, int mode)
 		DIG_Fine_gain_reg = abs(800 * gain / (Dcg_gainx100 * Coarse_gain *
 							DIG_gain) / ANA_Fine_gainx64);
 
-	if (sc400ai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
-		sc400ai->is_thunderboot = false;
-		__sc400ai_power_on(sc400ai);
-	}
-
-	dev_info(&sc400ai->client->dev,
+	dev_dbg(&sc400ai->client->dev,
 		"%s: mode=%d, Coarse_gain_reg:%d ANA_Fine_gain_reg:%d DIG_gain_reg:%d DIG_Fine_gain_reg:%d\n",
 		__func__, mode,
 		Coarse_gain_reg, ANA_Fine_gain_reg,
@@ -1028,7 +884,7 @@ static int sc400ai_set_gain_reg(struct sc400ai *sc400ai, u32 gain, int mode)
 					SC400AI_REG_ANA_FINE_GAIN,
 					SC400AI_REG_VALUE_08BIT,
 					ANA_Fine_gain_reg);
-	} else { // hdr short gain
+	} else {	/* hdr short gain */
 		ret = sc400ai_write_reg(sc400ai->client,
 					SC400AI_REG_SDIG_GAIN,
 					SC400AI_REG_VALUE_08BIT,
@@ -1073,28 +929,33 @@ static int sc400ai_set_hdrae(struct sc400ai *sc400ai,
 	m_a_gain = ae->middle_gain_reg;
 	s_a_gain = ae->short_gain_reg;
 
-	dev_info(&sc400ai->client->dev,
+	dev_dbg(&sc400ai->client->dev,
 		"L_exp: 0x%x, M_exp: 0x%x, S_exp: 0x%x, L_tg: 0x%x, M_tg: 0x%x, S_tg: 0x%x\n",
 		l_exp_time, m_exp_time, s_exp_time,
 		l_a_gain, m_a_gain, s_a_gain);
 
 	if (sc400ai->cur_mode->hdr_mode == HDR_X2) {
-		//2 stagger
+		/* 2 stagger */
 		l_exp_time = m_exp_time;
 		l_a_gain = m_a_gain;
 	}
 
-	//set exposure
+	/* set exposure */
 	l_exp_time = l_exp_time << 1;
 	s_exp_time = s_exp_time << 1;
 	if (s_a_gain != l_a_gain)
-		dev_err(&sc400ai->client->dev,
+		dev_dbg(&sc400ai->client->dev,
 			"line mode: LF and SF gains must be equal, l_a_gain: 0x%x, s_a_gain: 0x%x\n",
 			l_a_gain, s_a_gain);
-	if (l_exp_time > SC400AI_MAX_LONG_EXPOSURE)		// (2*0xbb8 - 2*0xb4 - 13)
-		l_exp_time = SC400AI_MAX_LONG_EXPOSURE;
-	if (s_exp_time > SC400AI_MAX_SHORT_EXPOSURE)		// (2*0xb4 - 10)
-		s_exp_time = SC400AI_MAX_LONG_EXPOSURE;
+	/* Dynamic long-exp max: 2*VTS - 2*0xb4 - 13 */
+	{
+		u32 l_exp_max = 2 * sc400ai->cur_vts - 2 * 0xb4 - 13;
+
+		if (l_exp_time > l_exp_max)
+			l_exp_time = l_exp_max;
+	}
+	if (s_exp_time > SC400AI_MAX_SHORT_EXPOSURE)		/* (2*0xb4 - 10) */
+		s_exp_time = SC400AI_MAX_SHORT_EXPOSURE;
 
 	/* LE */
 	ret = sc400ai_write_reg(sc400ai->client,
@@ -1132,21 +993,42 @@ static int sc400ai_get_reso_dist(const struct sc400ai_mode *mode,
 }
 
 static const struct sc400ai_mode *
-sc400ai_find_best_fit(struct v4l2_subdev_format *fmt)
+sc400ai_find_best_fit(struct sc400ai *sc400ai, struct v4l2_subdev_format *fmt,
+		      u32 hdr_mode)
 {
 	struct v4l2_mbus_framefmt *framefmt = &fmt->format;
 	int dist;
-	int cur_best_fit = 0;
+	int cur_best_fit = -1;
 	int cur_best_fit_dist = -1;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		if (supported_modes[i].lane_num != sc400ai->lane_num ||
+		    supported_modes[i].hdr_mode != hdr_mode)
+			continue;
 		dist = sc400ai_get_reso_dist(&supported_modes[i], framefmt);
 		if (cur_best_fit_dist == -1 || dist < cur_best_fit_dist) {
 			cur_best_fit_dist = dist;
 			cur_best_fit = i;
 		}
 	}
+
+	if (cur_best_fit < 0) {
+		/* Fall back to any mode for this lane number. */
+		for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+			if (supported_modes[i].lane_num != sc400ai->lane_num)
+				continue;
+			dist = sc400ai_get_reso_dist(&supported_modes[i],
+						     framefmt);
+			if (cur_best_fit_dist == -1 || dist < cur_best_fit_dist) {
+				cur_best_fit_dist = dist;
+				cur_best_fit = i;
+			}
+		}
+	}
+
+	if (cur_best_fit < 0)
+		cur_best_fit = 0;
 
 	return &supported_modes[cur_best_fit];
 }
@@ -1158,10 +1040,13 @@ static int sc400ai_set_fmt(struct v4l2_subdev *sd,
 	struct sc400ai *sc400ai = to_sc400ai(sd);
 	const struct sc400ai_mode *mode;
 	s64 h_blank, vblank_def;
+	u32 dst_link_freq;
+	u64 dst_pixel_rate;
 
 	mutex_lock(&sc400ai->mutex);
 
-	mode = sc400ai_find_best_fit(fmt);
+	mode = sc400ai_find_best_fit(sc400ai, fmt,
+				      sc400ai->cur_mode->hdr_mode);
 	fmt->format.code = mode->bus_fmt;
 	fmt->format.width = mode->width;
 	fmt->format.height = mode->height;
@@ -1182,6 +1067,12 @@ static int sc400ai_set_fmt(struct v4l2_subdev *sd,
 		__v4l2_ctrl_modify_range(sc400ai->vblank, vblank_def,
 					 SC400AI_VTS_MAX - mode->height,
 					 1, vblank_def);
+		dst_link_freq = mode->mipi_freq_idx;
+		/* Prefer div_u64: raw u64 / is __aeabi_uldivmod on ARM32 modules. */
+		dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->mipi_freq_idx] *
+					2 * sc400ai->lane_num, mode->bpp);
+		__v4l2_ctrl_s_ctrl(sc400ai->link_freq, dst_link_freq);
+		__v4l2_ctrl_s_ctrl_int64(sc400ai->pixel_rate, dst_pixel_rate);
 		sc400ai->cur_fps = mode->max_fps;
 		sc400ai->cur_vts = mode->vts_def;
 	}
@@ -1196,9 +1087,10 @@ static int sc400ai_get_fmt(struct v4l2_subdev *sd,
 			  struct v4l2_subdev_format *fmt)
 {
 	struct sc400ai *sc400ai = to_sc400ai(sd);
-	const struct sc400ai_mode *mode = sc400ai->cur_mode;
+	const struct sc400ai_mode *mode;
 
 	mutex_lock(&sc400ai->mutex);
+	mode = sc400ai->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -1242,7 +1134,7 @@ static int sc400ai_enum_frame_sizes(struct v4l2_subdev *sd,
 	if (fse->index >= ARRAY_SIZE(supported_modes))
 		return -EINVAL;
 
-	if (fse->code != supported_modes[1].bus_fmt)
+	if (fse->code != supported_modes[0].bus_fmt)
 		return -EINVAL;
 
 	fse->min_width  = supported_modes[fse->index].width;
@@ -1283,6 +1175,77 @@ static int sc400ai_g_frame_interval(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static const struct sc400ai_mode *sc400ai_find_mode(struct sc400ai *sc400ai,
+						    int fps)
+{
+	const struct sc400ai_mode *mode;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+		mode = &supported_modes[i];
+		if (mode->width == sc400ai->cur_mode->width &&
+		    mode->height == sc400ai->cur_mode->height &&
+		    mode->hdr_mode == sc400ai->cur_mode->hdr_mode &&
+		    mode->bus_fmt == sc400ai->cur_mode->bus_fmt &&
+		    mode->lane_num == sc400ai->lane_num &&
+		    DIV_ROUND_CLOSEST(mode->max_fps.denominator,
+				      mode->max_fps.numerator) == fps)
+			return mode;
+	}
+
+	return NULL;
+}
+
+static int sc400ai_s_frame_interval(struct v4l2_subdev *sd,
+				    struct v4l2_subdev_frame_interval *fi)
+{
+	struct sc400ai *sc400ai = to_sc400ai(sd);
+	const struct sc400ai_mode *mode;
+	struct v4l2_fract *fract = &fi->interval;
+	s64 h_blank, vblank_def;
+	u64 dst_pixel_rate;
+	int fps;
+
+	if (fi->pad != 0)
+		return -EINVAL;
+	if (fract->numerator == 0) {
+		v4l2_err(sd, "error param, check interval param\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&sc400ai->mutex);
+	if (sc400ai->streaming) {
+		mutex_unlock(&sc400ai->mutex);
+		return -EBUSY;
+	}
+
+	fps = DIV_ROUND_CLOSEST(fract->denominator, fract->numerator);
+	mode = sc400ai_find_mode(sc400ai, fps);
+	if (!mode) {
+		mutex_unlock(&sc400ai->mutex);
+		v4l2_err(sd, "couldn't match frame interval\n");
+		return -EINVAL;
+	}
+
+	sc400ai->cur_mode = mode;
+	h_blank = mode->hts_def - mode->width;
+	__v4l2_ctrl_modify_range(sc400ai->hblank, h_blank,
+				 h_blank, 1, h_blank);
+	vblank_def = mode->vts_def - mode->height;
+	__v4l2_ctrl_modify_range(sc400ai->vblank, vblank_def,
+				 SC400AI_VTS_MAX - mode->height,
+				 1, vblank_def);
+	dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->mipi_freq_idx] *
+				 2 * sc400ai->lane_num, mode->bpp);
+	__v4l2_ctrl_s_ctrl(sc400ai->link_freq, mode->mipi_freq_idx);
+	__v4l2_ctrl_s_ctrl_int64(sc400ai->pixel_rate, dst_pixel_rate);
+	sc400ai->cur_fps = mode->max_fps;
+	sc400ai->cur_vts = mode->vts_def;
+	mutex_unlock(&sc400ai->mutex);
+
+	return 0;
+}
+
 static int sc400ai_g_mbus_config(struct v4l2_subdev *sd,
 				unsigned int pad_id,
 				struct v4l2_mbus_config *config)
@@ -1291,6 +1254,7 @@ static int sc400ai_g_mbus_config(struct v4l2_subdev *sd,
 	const struct sc400ai_mode *mode = sc400ai->cur_mode;
 	u32 val = 0;
 
+	memset(config, 0, sizeof(*config));
 	val = 1 << (sc400ai->lane_num - 1) |
 		V4L2_MBUS_CSI2_CHANNEL_0 |
 		V4L2_MBUS_CSI2_CONTINUOUS_CLOCK;
@@ -1347,30 +1311,42 @@ static long sc400ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
+		mutex_lock(&sc400ai->mutex);
 		w = sc400ai->cur_mode->width;
 		h = sc400ai->cur_mode->height;
 		for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
 			if (w == supported_modes[i].width &&
 			    h == supported_modes[i].height &&
-			    supported_modes[i].hdr_mode == hdr->hdr_mode) {
+			    supported_modes[i].hdr_mode == hdr->hdr_mode &&
+			    supported_modes[i].lane_num == sc400ai->lane_num) {
 				sc400ai->cur_mode = &supported_modes[i];
 				break;
 			}
 		}
 		if (i == ARRAY_SIZE(supported_modes)) {
 			dev_err(&sc400ai->client->dev,
-				"not find hdr mode:%d %dx%d config\n",
-				hdr->hdr_mode, w, h);
+				"not find hdr mode:%d %dx%d lane:%u config\n",
+				hdr->hdr_mode, w, h, sc400ai->lane_num);
 			ret = -EINVAL;
 		} else {
-			w = sc400ai->cur_mode->hts_def - sc400ai->cur_mode->width;
-			h = sc400ai->cur_mode->vts_def - sc400ai->cur_mode->height;
+			const struct sc400ai_mode *mode = sc400ai->cur_mode;
+			u32 dst_link_freq;
+	u64 dst_pixel_rate;
+
+			w = mode->hts_def - mode->width;
+			h = mode->vts_def - mode->height;
 			__v4l2_ctrl_modify_range(sc400ai->hblank, w, w, 1, w);
 			__v4l2_ctrl_modify_range(sc400ai->vblank, h,
-						 SC400AI_VTS_MAX - sc400ai->cur_mode->height, 1, h);
-			sc400ai->cur_fps = sc400ai->cur_mode->max_fps;
-			sc400ai->cur_vts = sc400ai->cur_mode->vts_def;
+						 SC400AI_VTS_MAX - mode->height, 1, h);
+			dst_link_freq = mode->mipi_freq_idx;
+			dst_pixel_rate = div_u64((u64)link_freq_menu_items[mode->mipi_freq_idx] *
+						2 * sc400ai->lane_num, mode->bpp);
+			__v4l2_ctrl_s_ctrl(sc400ai->link_freq, dst_link_freq);
+			__v4l2_ctrl_s_ctrl_int64(sc400ai->pixel_rate, dst_pixel_rate);
+			sc400ai->cur_fps = mode->max_fps;
+			sc400ai->cur_vts = mode->vts_def;
 		}
+		mutex_unlock(&sc400ai->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
 		if (sc400ai->cur_mode->hdr_mode == HDR_X2)
@@ -1407,8 +1383,8 @@ static long sc400ai_compat_ioctl32(struct v4l2_subdev *sd,
 {
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
-	struct rkmodule_awb_cfg *cfg;
 	struct rkmodule_hdr_cfg *hdr;
+	struct rkmodule_channel_info *ch_info;
 	struct preisp_hdrae_exp_s *hdrae;
 	long ret = 0;
 	u32 stream = 0;
@@ -1428,21 +1404,6 @@ static long sc400ai_compat_ioctl32(struct v4l2_subdev *sd,
 				ret = -EFAULT;
 		}
 		kfree(inf);
-		break;
-	case RKMODULE_AWB_CFG:
-		cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
-		if (!cfg) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		if (copy_from_user(cfg, up, sizeof(*cfg))) {
-			kfree(cfg);
-			return -EFAULT;
-		}
-
-		sc400ai_ioctl(sd, cmd, cfg);
-		kfree(cfg);
 		break;
 	case RKMODULE_GET_HDR_CFG:
 		hdr = kzalloc(sizeof(*hdr), GFP_KERNEL);
@@ -1471,7 +1432,7 @@ static long sc400ai_compat_ioctl32(struct v4l2_subdev *sd,
 			return -EFAULT;
 		}
 
-		sc400ai_ioctl(sd, cmd, hdr);
+		ret = sc400ai_ioctl(sd, cmd, hdr);
 		kfree(hdr);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
@@ -1486,14 +1447,29 @@ static long sc400ai_compat_ioctl32(struct v4l2_subdev *sd,
 			return -EFAULT;
 		}
 
-		sc400ai_ioctl(sd, cmd, hdrae);
+		ret = sc400ai_ioctl(sd, cmd, hdrae);
 		kfree(hdrae);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		if (copy_from_user(&stream, up, sizeof(u32)))
 			return -EFAULT;
 
-		sc400ai_ioctl(sd, cmd, &stream);
+		ret = sc400ai_ioctl(sd, cmd, &stream);
+		break;
+	case RKMODULE_GET_CHANNEL_INFO:
+		ch_info = kzalloc(sizeof(*ch_info), GFP_KERNEL);
+		if (!ch_info) {
+			ret = -ENOMEM;
+			return ret;
+		}
+
+		ret = sc400ai_ioctl(sd, cmd, ch_info);
+		if (!ret) {
+			ret = copy_to_user(up, ch_info, sizeof(*ch_info));
+			if (ret)
+				ret = -EFAULT;
+		}
+		kfree(ch_info);
 		break;
 	default:
 		ret = -ENOIOCTLCMD;
@@ -1519,8 +1495,7 @@ static int __sc400ai_start_stream(struct sc400ai *sc400ai)
 		if (ret)
 			return ret;
 		if (sc400ai->has_init_exp && sc400ai->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc400ai_ioctl(&sc400ai->subdev, PREISP_CMD_SET_HDRAE_EXP,
-				&sc400ai->init_hdrae_exp);
+			ret = sc400ai_set_hdrae(sc400ai, &sc400ai->init_hdrae_exp);
 			if (ret) {
 				dev_err(&sc400ai->client->dev,
 					"init exp fail in hdr mode\n");
@@ -1543,11 +1518,18 @@ retry:
 
 static int __sc400ai_stop_stream(struct sc400ai *sc400ai)
 {
-	sc400ai->has_init_exp = false;
-	if (sc400ai->is_thunderboot) {
-		sc400ai->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc400ai->is_tb_ref_held) {
+		sc400ai->is_tb_ref_held = false;
 		pm_runtime_put(&sc400ai->client->dev);
 	}
+	sc400ai->has_init_exp = false;
+	if (sc400ai->is_thunderboot)
+		sc400ai->is_first_streamoff = true;
 
 	return sc400ai_write_reg(sc400ai->client,
 				 SC400AI_REG_CTRL_MODE,
@@ -1560,6 +1542,7 @@ static int sc400ai_s_stream(struct v4l2_subdev *sd, int on)
 	struct sc400ai *sc400ai = to_sc400ai(sd);
 	struct i2c_client *client = sc400ai->client;
 	int ret = 0;
+	bool need_delay = false;
 
 	mutex_lock(&sc400ai->mutex);
 	on = !!on;
@@ -1567,13 +1550,48 @@ static int sc400ai_s_stream(struct v4l2_subdev *sd, int on)
 		goto unlock_and_return;
 
 	if (on) {
-		if (sc400ai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
+		if (sc400ai->is_thunderboot &&
+		    rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc400ai->is_thunderboot = false;
-			__sc400ai_power_on(sc400ai);
+			ret = __sc400ai_power_on(sc400ai);
+			if (ret) {
+				sc400ai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc400ai->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc400ai->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc400ai->is_thunderboot_ng = false;
+				sc400ai->is_thunderboot = true;
+				clk_disable_unprepare(sc400ai->xvclk);
+				if (!IS_ERR(sc400ai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc400ai->pwdn_gpio, 0);
+				if (!IS_ERR(sc400ai->reset_gpio))
+					gpiod_set_value_cansleep(sc400ai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc400ai->pins_sleep))
+					pinctrl_select_state(sc400ai->pinctrl,
+							     sc400ai->pins_sleep);
+				if (sc400ai->is_regulators_enabled) {
+					regulator_bulk_disable(SC400AI_NUM_SUPPLIES,
+							       sc400ai->supplies);
+					sc400ai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 
@@ -1583,10 +1601,9 @@ static int sc400ai_s_stream(struct v4l2_subdev *sd, int on)
 			pm_runtime_put(&client->dev);
 			goto unlock_and_return;
 		}
-		/* delay 10ms above after stream on */
-		usleep_range(10000, 20000);
+		need_delay = true;
 	} else {
-		__sc400ai_stop_stream(sc400ai);
+		ret = __sc400ai_stop_stream(sc400ai);
 		pm_runtime_put(&client->dev);
 	}
 
@@ -1594,6 +1611,9 @@ static int sc400ai_s_stream(struct v4l2_subdev *sd, int on)
 
 unlock_and_return:
 	mutex_unlock(&sc400ai->mutex);
+	/* delay 10ms above after stream on, without holding the mutex */
+	if (need_delay && !ret)
+		usleep_range(10000, 20000);
 
 	return ret;
 }
@@ -1620,7 +1640,7 @@ static int sc400ai_s_power(struct v4l2_subdev *sd, int on)
 		ret = sc400ai_write_array(sc400ai->client, sc400ai_global_regs);
 		if (ret) {
 			v4l2_err(sd, "could not set init registers\n");
-			pm_runtime_put_noidle(&client->dev);
+			pm_runtime_put(&client->dev);
 			goto unlock_and_return;
 		}
 
@@ -1656,9 +1676,9 @@ static int __sc400ai_power_on(struct sc400ai *sc400ai)
 	}
 	ret = clk_set_rate(sc400ai->xvclk, SC400AI_XVCLK_FREQ);
 	if (ret < 0)
-		dev_warn(dev, "Failed to set xvclk rate (24MHz)\n");
+		dev_warn(dev, "Failed to set xvclk rate (27MHz)\n");
 	if (clk_get_rate(sc400ai->xvclk) != SC400AI_XVCLK_FREQ)
-		dev_warn(dev, "xvclk mismatched, modes are based on 24MHz\n");
+		dev_warn(dev, "xvclk mismatched, modes are based on 27MHz\n");
 	ret = clk_prepare_enable(sc400ai->xvclk);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable xvclk\n");
@@ -1676,6 +1696,7 @@ static int __sc400ai_power_on(struct sc400ai *sc400ai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc400ai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc400ai->reset_gpio))
 		gpiod_set_value_cansleep(sc400ai->reset_gpio, 1);
@@ -1706,6 +1727,16 @@ static void __sc400ai_power_off(struct sc400ai *sc400ai)
 	int ret;
 	struct device *dev = &sc400ai->client->dev;
 
+	/*
+	 * Probe enables xvclk before the thunderboot early-return. Drop
+	 * that enable on every power-off, including remove without stream.
+	 */
+	clk_disable_unprepare(sc400ai->xvclk);
+	if (sc400ai->is_thunderboot_ng) {
+		sc400ai->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc400ai->xvclk);
+	}
 	if (sc400ai->is_thunderboot) {
 		if (sc400ai->is_first_streamoff) {
 			sc400ai->is_thunderboot = false;
@@ -1717,7 +1748,6 @@ static void __sc400ai_power_off(struct sc400ai *sc400ai)
 
 	if (!IS_ERR(sc400ai->pwdn_gpio))
 		gpiod_set_value_cansleep(sc400ai->pwdn_gpio, 0);
-	clk_disable_unprepare(sc400ai->xvclk);
 	if (!IS_ERR(sc400ai->reset_gpio))
 		gpiod_set_value_cansleep(sc400ai->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc400ai->pins_sleep)) {
@@ -1726,7 +1756,10 @@ static void __sc400ai_power_off(struct sc400ai *sc400ai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC400AI_NUM_SUPPLIES, sc400ai->supplies);
+	if (sc400ai->is_regulators_enabled) {
+		regulator_bulk_disable(SC400AI_NUM_SUPPLIES, sc400ai->supplies);
+		sc400ai->is_regulators_enabled = false;
+	}
 }
 
 static int sc400ai_runtime_resume(struct device *dev)
@@ -1808,6 +1841,7 @@ static const struct v4l2_subdev_core_ops sc400ai_core_ops = {
 static const struct v4l2_subdev_video_ops sc400ai_video_ops = {
 	.s_stream = sc400ai_s_stream,
 	.g_frame_interval = sc400ai_g_frame_interval,
+	.s_frame_interval = sc400ai_s_frame_interval,
 };
 
 static const struct v4l2_subdev_pad_ops sc400ai_pad_ops = {
@@ -1840,6 +1874,7 @@ static int sc400ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct i2c_client *client = sc400ai->client;
 	s64 max;
 	int ret = 0;
+	int pm_ret;
 	u32 val = 0;
 
 	/* Propagate change of current control to all related controls */
@@ -1854,12 +1889,13 @@ static int sc400ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	pm_ret = pm_runtime_get_if_in_use(&client->dev);
+	if (pm_ret == 0)
 		return 0;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
-		  // max expo line vts-4!
+		/* max expo line: vts - 4! */
 		if (sc400ai->cur_mode->hdr_mode == NO_HDR) {
 			val = ctrl->val * 2;
 			/* 4 least significant bits of expsoure are fractional part */
@@ -1904,7 +1940,9 @@ static int sc400ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_HFLIP:
 		ret = sc400ai_read_reg(sc400ai->client, SC400AI_FLIP_MIRROR_REG,
 				       SC400AI_REG_VALUE_08BIT, &val);
-		ret |= sc400ai_write_reg(sc400ai->client,
+		if (ret)
+			break;
+		ret = sc400ai_write_reg(sc400ai->client,
 					SC400AI_FLIP_MIRROR_REG,
 					SC400AI_REG_VALUE_08BIT,
 					SC400AI_FETCH_MIRROR(val, ctrl->val));
@@ -1912,7 +1950,9 @@ static int sc400ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VFLIP:
 		ret = sc400ai_read_reg(sc400ai->client, SC400AI_FLIP_MIRROR_REG,
 				      SC400AI_REG_VALUE_08BIT, &val);
-		ret |= sc400ai_write_reg(sc400ai->client,
+		if (ret)
+			break;
+		ret = sc400ai_write_reg(sc400ai->client,
 					SC400AI_FLIP_MIRROR_REG,
 					SC400AI_REG_VALUE_08BIT,
 					SC400AI_FETCH_FLIP(val, ctrl->val));
@@ -1923,7 +1963,8 @@ static int sc400ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	pm_runtime_put(&client->dev);
+	if (pm_ret > 0)
+		pm_runtime_put(&client->dev);
 
 	return ret;
 }
@@ -1937,7 +1978,7 @@ static int sc400ai_parse_of(struct sc400ai *sc400ai)
 	struct device *dev = &sc400ai->client->dev;
 	struct device_node *endpoint;
 	struct fwnode_handle *fwnode;
-	int rval, hdr_mode = 0;
+	int rval, hdr_mode = NO_HDR;
 
 	endpoint = of_graph_get_next_endpoint(dev->of_node, NULL);
 	if (!endpoint) {
@@ -1946,31 +1987,43 @@ static int sc400ai_parse_of(struct sc400ai *sc400ai)
 	}
 	fwnode = of_fwnode_handle(endpoint);
 	rval = fwnode_property_read_u32_array(fwnode, "data-lanes", NULL, 0);
+	of_node_put(endpoint);
 	if (rval <= 0) {
-		dev_warn(dev, " Get mipi lane num failed!\n");
-		return -1;
+		dev_warn(dev, "Get mipi lane num failed!\n");
+		return -EINVAL;
 	}
 
 	of_property_read_u32(dev->of_node, OF_CAMERA_HDR_MODE, &hdr_mode);
 
 	sc400ai->lane_num = rval;
-	sc400ai->cfg_num = ARRAY_SIZE(supported_modes);
 
 	if (sc400ai->lane_num == 2) {
 		if (hdr_mode == HDR_X2) {
-			sc400ai->cur_mode = &supported_modes[2];	// hdr 2x
-			dev_info(dev, "lane_num(%d) HDR_X2 mode\n", sc400ai->lane_num);
+			sc400ai->cur_mode = &supported_modes[2];	/* hdr 2x */
+			dev_info(dev, "lane_num(%d) HDR_X2 mode\n",
+				 sc400ai->lane_num);
 		} else if (hdr_mode == NO_HDR) {
-			sc400ai->cur_mode = &supported_modes[1];	// linear 2lane
-			dev_info(dev, "lane_num(%d) NO_HDR mode\n", sc400ai->lane_num);
+			sc400ai->cur_mode = &supported_modes[1];	/* linear 2lane */
+			dev_info(dev, "lane_num(%d) NO_HDR mode\n",
+				 sc400ai->lane_num);
+		} else {
+			dev_err(dev, "unsupported hdr_mode(%d) with 2 lanes\n",
+				hdr_mode);
+			return -EINVAL;
 		}
 	} else if (sc400ai->lane_num == 4) {
-		sc400ai->cur_mode = &supported_modes[0];	// linear 4lane
+		if (hdr_mode != NO_HDR) {
+			dev_err(dev, "unsupported hdr_mode(%d) with 4 lanes\n",
+				hdr_mode);
+			return -EINVAL;
+		}
+		sc400ai->cur_mode = &supported_modes[0];	/* linear 4lane */
 		dev_info(dev, "lane_num(%d) NO_HDR mode\n", sc400ai->lane_num);
 	} else {
 		dev_err(dev, "unsupported lane_num(%d)\n", sc400ai->lane_num);
-		return -1;
+		return -EINVAL;
 	}
+
 	return 0;
 }
 
@@ -1996,21 +2049,17 @@ static int sc400ai_initialize_controls(struct sc400ai *sc400ai)
 				V4L2_CID_LINK_FREQ,
 				ARRAY_SIZE(link_freq_menu_items) - 1, 0,
 				link_freq_menu_items);
-	if (sc400ai->link_freq)
+	if (sc400ai->link_freq) {
 		sc400ai->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	__v4l2_ctrl_s_ctrl(sc400ai->link_freq, mode->mipi_freq_idx);
-
-	if (ret < 0)
-		dev_err(dev, "get data num failed");
+		__v4l2_ctrl_s_ctrl(sc400ai->link_freq, mode->mipi_freq_idx);
+	}
 
 	if (mode->mipi_freq_idx == 0)
 		dst_pixel_rate = PIXEL_RATE_WITH_315M_10BIT;
 	else if (mode->mipi_freq_idx == 1)
 		dst_pixel_rate = PIXEL_RATE_WITH_630M_10BIT;
-	else if (mode->mipi_freq_idx == 2)
-		dst_pixel_rate = PIXEL_RATE_WITH_1080M_10BIT;
 
-	dev_err(dev, "dst_pixel_rate = %lld mipi_freq_idx:%d\n",
+	dev_dbg(dev, "dst_pixel_rate = %lld mipi_freq_idx:%d\n",
 		dst_pixel_rate, mode->mipi_freq_idx);
 	sc400ai->pixel_rate = v4l2_ctrl_new_std(handler, NULL,
 						V4L2_CID_PIXEL_RATE, 0,
@@ -2084,12 +2133,15 @@ static int sc400ai_check_sensor_id(struct sc400ai *sc400ai,
 
 	ret = sc400ai_read_reg(client, SC400AI_REG_CHIP_ID,
 			       SC400AI_REG_VALUE_16BIT, &id);
-	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
+	if (ret || id != CHIP_ID) {
+		if (ret)
+			dev_err(dev, "Read sensor id failed, ret(%d)\n", ret);
+		else
+			dev_err(dev, "Unexpected sensor id(%06x)\n", id);
 		return -ENODEV;
 	}
 
-	dev_info(dev, "Detected SC400AI(%06x) sensor\n", CHIP_ID);
+	dev_info(dev, "Detected SC400AI(%06x) sensor\n", id);
 
 	return 0;
 }
@@ -2115,9 +2167,8 @@ static int sc400ai_probe(struct i2c_client *client,
 	struct v4l2_subdev *sd;
 	char facing[2];
 	int ret;
-	u32 i, hdr_mode = 0;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -2126,7 +2177,6 @@ static int sc400ai_probe(struct i2c_client *client,
 	if (!sc400ai)
 		return -ENOMEM;
 
-	of_property_read_u32(node, OF_CAMERA_HDR_MODE, &hdr_mode);
 	ret = of_property_read_u32(node, RKMODULE_CAMERA_MODULE_INDEX,
 				   &sc400ai->module_index);
 	ret |= of_property_read_string(node, RKMODULE_CAMERA_MODULE_FACING,
@@ -2143,14 +2193,6 @@ static int sc400ai_probe(struct i2c_client *client,
 	sc400ai->is_thunderboot = IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_THUNDER_BOOT_ISP);
 
 	sc400ai->client = client;
-	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-		if (hdr_mode == supported_modes[i].hdr_mode) {
-			sc400ai->cur_mode = &supported_modes[i];
-			break;
-		}
-	}
-	if (i == ARRAY_SIZE(supported_modes))
-		sc400ai->cur_mode = &supported_modes[0];
 
 	sc400ai->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc400ai->xvclk)) {
@@ -2199,8 +2241,8 @@ static int sc400ai_probe(struct i2c_client *client,
 	}
 	ret = sc400ai_parse_of(sc400ai);
 	if (ret != 0) {
-		dev_err(dev, "Failed to get power regulators\n");
-		return -EINVAL;
+		dev_err(dev, "Failed to parse mode/lane info\n");
+		return ret;
 	}
 	mutex_init(&sc400ai->mutex);
 
@@ -2247,13 +2289,23 @@ static int sc400ai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc400ai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc400ai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc400ai->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -2280,6 +2332,13 @@ static int sc400ai_remove(struct i2c_client *client)
 	v4l2_ctrl_handler_free(&sc400ai->ctrl_handler);
 	mutex_destroy(&sc400ai->mutex);
 
+	if (sc400ai->is_tb_ref_held) {
+		sc400ai->is_tb_ref_held = false;
+		/* Allow __sc400ai_power_off() to run the full teardown. */
+		sc400ai->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
+
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc400ai_power_off(sc400ai);
@@ -2297,7 +2356,7 @@ MODULE_DEVICE_TABLE(of, sc400ai_of_match);
 #endif
 
 static const struct i2c_device_id sc400ai_match_id[] = {
-	{ "smartsens,sc400ai", 0 },
+	{ "sc400ai", 0 },
 	{ },
 };
 
