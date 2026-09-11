@@ -45,7 +45,7 @@ static struct completion sfc_irq_complete;
 
 static int rksfc_clk_set_rate(struct rksfc_info *sfc, unsigned long speed)
 {
-	if (g_sfc_info.version < SFC_VER_8 || sfc->sclk_x2_bypass)
+	if (((g_sfc_info.version > SFC_VER_3) && (g_sfc_info.version < SFC_VER_8)) || sfc->sclk_x2_bypass)
 		return clk_set_rate(sfc->clk, speed);
 	else
 		return clk_set_rate(sfc->clk, speed * 2);
@@ -53,7 +53,7 @@ static int rksfc_clk_set_rate(struct rksfc_info *sfc, unsigned long speed)
 
 static unsigned long rksfc_clk_get_rate(struct rksfc_info *sfc)
 {
-	if (g_sfc_info.version < SFC_VER_8 || sfc->sclk_x2_bypass)
+	if (((g_sfc_info.version > SFC_VER_3) && (g_sfc_info.version < SFC_VER_8)) || sfc->sclk_x2_bypass)
 		return clk_get_rate(sfc->clk);
 	else
 		return clk_get_rate(sfc->clk) / 2;
