@@ -9,7 +9,6 @@
  * V0.0X01.0X03 add delay to fix aov blc issue
  */
 
-// #define DEBUG
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -18,11 +17,9 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
-#include <linux/rk-preisp.h>
 #include <media/media-entity.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
@@ -38,13 +35,20 @@
 
 #define SC2336P_LANES 2
 #define SC2336P_BITS_PER_SAMPLE 10
-#define SC2336P_LINK_FREQ_405 185625000 //202500000
+#define SC2336P_LINK_FREQ_405 202500000
 
 #define PIXEL_RATE_WITH_405M_10BIT                                             \
 	(SC2336P_LINK_FREQ_405 * 2 * SC2336P_LANES / SC2336P_BITS_PER_SAMPLE)
 
 #define CHIP_ID 0x9b3a
 #define SC2336P_REG_CHIP_ID 0x3107
+
+/*
+ * According to sensor FAE: the chip id can only be read out after the
+ * sensor has been put into streaming, 0x301a must be preset to 0xf8
+ * before streaming on.
+ */
+#define SC2336P_REG_ID_SETUP 0x301a
 
 #define SC2336P_REG_CTRL_MODE 0x0100
 #define SC2336P_MODE_SW_STANDBY 0x0
@@ -61,13 +65,9 @@
 #define SC2336P_REG_DIG_FINE_GAIN 0x3e07
 #define SC2336P_REG_ANA_GAIN 0x3e09
 #define SC2336P_GAIN_MIN 0x0020
-#define SC2336P_GAIN_MAX (4096) //32*4*32
+#define SC2336P_GAIN_MAX (4096) /* 32 * 4 * 32 */
 #define SC2336P_GAIN_STEP 1
 #define SC2336P_GAIN_DEFAULT 0x80
-
-#define SC2336P_REG_GROUP_HOLD 0x3812
-#define SC2336P_GROUP_HOLD_START 0x00
-#define SC2336P_GROUP_HOLD_END 0x30
 
 #define SC2336P_REG_TEST_PATTERN 0x4501
 #define SC2336P_TEST_PATTERN_BIT_MASK BIT(3)
@@ -142,7 +142,6 @@ struct sc2336p {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *anal_gain;
-	struct v4l2_ctrl *digi_gain;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *pixel_rate;
@@ -156,22 +155,15 @@ struct sc2336p {
 	const char *module_facing;
 	const char *module_name;
 	const char *len_name;
-	u32 cur_vts;
-	bool has_init_exp;
 	bool is_thunderboot;
+	bool is_thunderboot_ng;
+	bool is_tb_ref_held;
 	bool is_first_streamoff;
-	struct preisp_hdrae_exp_s init_hdrae_exp;
+	bool is_regulators_enabled;
 	enum rkmodule_sync_mode	sync_mode;
 };
 
 #define to_sc2336p(sd) container_of(sd, struct sc2336p, subdev)
-
-/*
- * Xclk 24Mhz
- */
-static const struct regval sc2336p_global_regs[] = {
-	{ REG_NULL, 0x00 },
-};
 
 /*
  * Xclk 24Mhz
@@ -308,10 +300,9 @@ static const struct regval sc2336p_linear_10_1920x1080_30fps_regs[] = {
 	{ 0x5afd, 0x3c },
 	{ 0x5afe, 0x30 },
 	{ 0x5aff, 0x28 },
-	{ 0x3028, 0x04 },	//Power on delay(0.6ms) before exposure
+	{ 0x3028, 0x04 },	/* Power on delay(0.6ms) before exposure */
 	{ 0x36e9, 0x20 },
 	{ 0x37f9, 0x27 },
-	//{0x0100,0x01},
 	{ REG_NULL, 0x00 },
 };
 
@@ -454,7 +445,7 @@ static int sc2336p_set_gain_reg(struct sc2336p *sc2336p, u32 gain)
 		coarse_again = 0x0f;
 		coarse_dgain = 0x00;
 		fine_dgain = gain_factor * 128 / 1000 / 16;
-		//open dgain begin  max digital gain 4X
+		/* open dgain begin, max digital gain 4X */
 	} else if (gain_factor < 1000 * 64) { /*32x ~ 64x gain*/
 		coarse_again = 0x1f;
 		coarse_dgain = 0x00;
@@ -565,9 +556,10 @@ static int sc2336p_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc2336p *sc2336p = to_sc2336p(sd);
-	const struct sc2336p_mode *mode = sc2336p->cur_mode;
+	const struct sc2336p_mode *mode;
 
 	mutex_lock(&sc2336p->mutex);
+	mode = sc2336p->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -629,14 +621,16 @@ static int sc2336p_enable_test_pattern(struct sc2336p *sc2336p, u32 pattern)
 
 	ret = sc2336p_read_reg(sc2336p->client, SC2336P_REG_TEST_PATTERN,
 			       SC2336P_REG_VALUE_08BIT, &val);
+	if (ret)
+		return ret;
+
 	if (pattern)
 		val |= SC2336P_TEST_PATTERN_BIT_MASK;
 	else
 		val &= ~SC2336P_TEST_PATTERN_BIT_MASK;
 
-	ret |= sc2336p_write_reg(sc2336p->client, SC2336P_REG_TEST_PATTERN,
+	return sc2336p_write_reg(sc2336p->client, SC2336P_REG_TEST_PATTERN,
 				 SC2336P_REG_VALUE_08BIT, val);
-	return ret;
 }
 
 static int sc2336p_g_frame_interval(struct v4l2_subdev *sd,
@@ -703,8 +697,11 @@ static long sc2336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc2336p->cur_mode->hdr_mode)
+		mutex_lock(&sc2336p->mutex);
+		if (hdr->hdr_mode == sc2336p->cur_mode->hdr_mode) {
+			mutex_unlock(&sc2336p->mutex);
 			return 0;
+		}
 		w = sc2336p->cur_mode->width;
 		h = sc2336p->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc2336p->cur_mode->max_fps.denominator,
@@ -727,7 +724,7 @@ static long sc2336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		}
 		if (cur_best_fit == -1) {
 			dev_err(&sc2336p->client->dev,
-				"not find hdr mode:%d %dx%d config\n",
+				"not find hdr mode:%u %ux%u config\n",
 				hdr->hdr_mode, w, h);
 			ret = -EINVAL;
 		} else {
@@ -742,8 +739,7 @@ static long sc2336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 				SC2336P_VTS_MAX - sc2336p->cur_mode->height, 1,
 				h);
 		}
-		break;
-	case PREISP_CMD_SET_HDRAE_EXP:
+		mutex_unlock(&sc2336p->mutex);
 		break;
 	case RKMODULE_SET_QUICK_STREAM:
 
@@ -769,7 +765,7 @@ static long sc2336p_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_SYNC_MODE:
 		sync_mode = (u32 *)arg;
-		if (sync_mode) {
+		if (*sync_mode) {
 			sc2336p->sync_mode = *sync_mode;
 			dev_info(&sc2336p->client->dev, "set sync mode is: %s\n",
 				 ((*sync_mode == EXTERNAL_MASTER_MODE) ||
@@ -793,7 +789,6 @@ static long sc2336p_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
 	struct rkmodule_hdr_cfg *hdr;
-	struct preisp_hdrae_exp_s *hdrae;
 	long ret;
 	u32 stream = 0;
 	u32 sync_mode;
@@ -841,20 +836,6 @@ static long sc2336p_compat_ioctl32(struct v4l2_subdev *sd, unsigned int cmd,
 			ret = -EFAULT;
 		kfree(hdr);
 		break;
-	case PREISP_CMD_SET_HDRAE_EXP:
-		hdrae = kzalloc(sizeof(*hdrae), GFP_KERNEL);
-		if (!hdrae) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		ret = copy_from_user(hdrae, up, sizeof(*hdrae));
-		if (!ret)
-			ret = sc2336p_ioctl(sd, cmd, hdrae);
-		else
-			ret = -EFAULT;
-		kfree(hdrae);
-		break;
 	case RKMODULE_SET_QUICK_STREAM:
 		ret = copy_from_user(&stream, up, sizeof(u32));
 		if (!ret)
@@ -899,17 +880,6 @@ static int __sc2336p_start_stream(struct sc2336p *sc2336p)
 		ret = __v4l2_ctrl_handler_setup(&sc2336p->ctrl_handler);
 		if (ret)
 			return ret;
-		if (sc2336p->has_init_exp &&
-		    sc2336p->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc2336p_ioctl(&sc2336p->subdev,
-					    PREISP_CMD_SET_HDRAE_EXP,
-					    &sc2336p->init_hdrae_exp);
-			if (ret) {
-				dev_err(&sc2336p->client->dev,
-					"init exp fail in hdr mode\n");
-				return ret;
-			}
-		}
 	}
 	ret = sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
 				SC2336P_REG_VALUE_08BIT,
@@ -919,17 +889,24 @@ static int __sc2336p_start_stream(struct sc2336p *sc2336p)
 
 static int __sc2336p_stop_stream(struct sc2336p *sc2336p)
 {
-	sc2336p->has_init_exp = false;
-	if (sc2336p->is_thunderboot) {
-		sc2336p->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc2336p->is_tb_ref_held) {
+		sc2336p->is_tb_ref_held = false;
 		pm_runtime_put(&sc2336p->client->dev);
 	}
+	if (sc2336p->is_thunderboot)
+		sc2336p->is_first_streamoff = true;
 	return sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
 				 SC2336P_REG_VALUE_08BIT,
 				 SC2336P_MODE_SW_STANDBY);
 }
 
 static int __sc2336p_power_on(struct sc2336p *sc2336p);
+static void __sc2336p_power_off(struct sc2336p *sc2336p);
 static int sc2336p_s_stream(struct v4l2_subdev *sd, int on)
 {
 	struct sc2336p *sc2336p = to_sc2336p(sd);
@@ -944,11 +921,45 @@ static int sc2336p_s_stream(struct v4l2_subdev *sd, int on)
 		if (sc2336p->is_thunderboot &&
 		    rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc2336p->is_thunderboot = false;
-			__sc2336p_power_on(sc2336p);
+			ret = __sc2336p_power_on(sc2336p);
+			if (ret) {
+				sc2336p->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc2336p->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc2336p->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc2336p->is_thunderboot_ng = false;
+				sc2336p->is_thunderboot = true;
+				clk_disable_unprepare(sc2336p->xvclk);
+				if (!IS_ERR(sc2336p->pwdn_gpio))
+					gpiod_set_value_cansleep(sc2336p->pwdn_gpio, 0);
+				if (!IS_ERR(sc2336p->reset_gpio))
+					gpiod_set_value_cansleep(sc2336p->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc2336p->pins_sleep))
+					pinctrl_select_state(sc2336p->pinctrl,
+							     sc2336p->pins_sleep);
+				if (sc2336p->is_regulators_enabled) {
+					regulator_bulk_disable(SC2336P_NUM_SUPPLIES,
+							       sc2336p->supplies);
+					sc2336p->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc2336p_start_stream(sc2336p);
@@ -987,16 +998,6 @@ static int sc2336p_s_power(struct v4l2_subdev *sd, int on)
 			goto unlock_and_return;
 		}
 
-		if (!sc2336p->is_thunderboot) {
-			ret = sc2336p_write_array(sc2336p->client,
-						  sc2336p_global_regs);
-			if (ret) {
-				v4l2_err(sd, "could not set init registers\n");
-				pm_runtime_put_noidle(&client->dev);
-				goto unlock_and_return;
-			}
-		}
-
 		sc2336p->power_on = true;
 	} else {
 		pm_runtime_put(&client->dev);
@@ -1030,10 +1031,10 @@ static int __sc2336p_power_on(struct sc2336p *sc2336p)
 	}
 	ret = clk_set_rate(sc2336p->xvclk, sc2336p->cur_mode->xvclk_freq);
 	if (ret < 0)
-		dev_warn(dev, "Failed to set xvclk rate (%dHz)\n",
+		dev_warn(dev, "Failed to set xvclk rate (%uHz)\n",
 			 sc2336p->cur_mode->xvclk_freq);
 	if (clk_get_rate(sc2336p->xvclk) != sc2336p->cur_mode->xvclk_freq)
-		dev_warn(dev, "xvclk mismatched, modes are based on %dHz\n",
+		dev_warn(dev, "xvclk mismatched, modes are based on %uHz\n",
 			 sc2336p->cur_mode->xvclk_freq);
 	ret = clk_prepare_enable(sc2336p->xvclk);
 	if (ret < 0) {
@@ -1052,6 +1053,7 @@ static int __sc2336p_power_on(struct sc2336p *sc2336p)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc2336p->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc2336p->reset_gpio))
 		gpiod_set_value_cansleep(sc2336p->reset_gpio, 1);
@@ -1083,6 +1085,11 @@ static void __sc2336p_power_off(struct sc2336p *sc2336p)
 	struct device *dev = &sc2336p->client->dev;
 
 	clk_disable_unprepare(sc2336p->xvclk);
+	if (sc2336p->is_thunderboot_ng) {
+		sc2336p->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc2336p->xvclk);
+	}
 	if (sc2336p->is_thunderboot) {
 		if (sc2336p->is_first_streamoff) {
 			sc2336p->is_thunderboot = false;
@@ -1102,7 +1109,11 @@ static void __sc2336p_power_off(struct sc2336p *sc2336p)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC2336P_NUM_SUPPLIES, sc2336p->supplies);
+	if (sc2336p->is_regulators_enabled) {
+		regulator_bulk_disable(SC2336P_NUM_SUPPLIES,
+				       sc2336p->supplies);
+		sc2336p->is_regulators_enabled = false;
+	}
 }
 
 static int sc2336p_runtime_resume(struct device *dev)
@@ -1221,7 +1232,8 @@ static int sc2336p_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	ret = pm_runtime_get_if_in_use(&client->dev);
+	if (ret <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1259,7 +1271,6 @@ static int sc2336p_set_ctrl(struct v4l2_ctrl *ctrl)
 			sc2336p->client, SC2336P_REG_VTS_L,
 			SC2336P_REG_VALUE_08BIT,
 			(ctrl->val + sc2336p->cur_mode->height) & 0xff);
-		sc2336p->cur_vts = ctrl->val + sc2336p->cur_mode->height;
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = sc2336p_enable_test_pattern(sc2336p, ctrl->val);
@@ -1267,18 +1278,22 @@ static int sc2336p_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_HFLIP:
 		ret = sc2336p_read_reg(sc2336p->client, SC2336P_FLIP_MIRROR_REG,
 				       SC2336P_REG_VALUE_08BIT, &val);
-		ret |= sc2336p_write_reg(sc2336p->client,
-					 SC2336P_FLIP_MIRROR_REG,
-					 SC2336P_REG_VALUE_08BIT,
-					 SC2336P_FETCH_MIRROR(val, ctrl->val));
+		if (ret)
+			break;
+		ret = sc2336p_write_reg(sc2336p->client,
+					SC2336P_FLIP_MIRROR_REG,
+					SC2336P_REG_VALUE_08BIT,
+					SC2336P_FETCH_MIRROR(val, ctrl->val));
 		break;
 	case V4L2_CID_VFLIP:
 		ret = sc2336p_read_reg(sc2336p->client, SC2336P_FLIP_MIRROR_REG,
 				       SC2336P_REG_VALUE_08BIT, &val);
-		ret |= sc2336p_write_reg(sc2336p->client,
-					 SC2336P_FLIP_MIRROR_REG,
-					 SC2336P_REG_VALUE_08BIT,
-					 SC2336P_FETCH_FLIP(val, ctrl->val));
+		if (ret)
+			break;
+		ret = sc2336p_write_reg(sc2336p->client,
+					SC2336P_FLIP_MIRROR_REG,
+					SC2336P_REG_VALUE_08BIT,
+					SC2336P_FETCH_FLIP(val, ctrl->val));
 		break;
 	default:
 		dev_warn(&client->dev, "%s Unhandled id:0x%x, val:0x%x\n",
@@ -1326,8 +1341,8 @@ static int sc2336p_initialize_controls(struct sc2336p *sc2336p)
 		v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0,
 				  PIXEL_RATE_WITH_405M_10BIT, 1,
 				  dst_pixel_rate);
-
-	__v4l2_ctrl_s_ctrl(sc2336p->link_freq, dst_link_freq);
+	if (sc2336p->pixel_rate)
+		sc2336p->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	h_blank = mode->hts_def - mode->width;
 	sc2336p->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
@@ -1365,7 +1380,7 @@ static int sc2336p_initialize_controls(struct sc2336p *sc2336p)
 	}
 
 	sc2336p->subdev.ctrl_handler = handler;
-	sc2336p->has_init_exp = false;
+	__v4l2_ctrl_s_ctrl(sc2336p->link_freq, dst_link_freq);
 
 	return 0;
 
@@ -1388,24 +1403,39 @@ static int sc2336p_check_sensor_id(struct sc2336p *sc2336p,
 		return 0;
 	}
 
-	// according to sensor FAE: need to start stream before read id of sc2336p sensor.
-	sc2336p_write_reg(sc2336p->client, 0x301A, SC2336P_REG_VALUE_08BIT,
-			  0xF8);
-	sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
-			  SC2336P_REG_VALUE_08BIT, SC2336P_MODE_STREAMING);
+	/* According to sensor FAE: need to start stream before read id */
+	ret = sc2336p_write_reg(sc2336p->client, SC2336P_REG_ID_SETUP,
+				SC2336P_REG_VALUE_08BIT, 0xF8);
+	if (ret)
+		return ret;
+	ret = sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
+				SC2336P_REG_VALUE_08BIT,
+				SC2336P_MODE_STREAMING);
+	if (ret)
+		goto err_standby;
 	usleep_range(5000, 6000);
 	ret = sc2336p_read_reg(client, SC2336P_REG_CHIP_ID,
 			       SC2336P_REG_VALUE_16BIT, &id);
-	sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
-			  SC2336P_REG_VALUE_08BIT, SC2336P_MODE_SW_STANDBY);
+	if (ret) {
+		dev_err(dev, "Failed to read sensor id, ret(%d)\n", ret);
+		goto err_standby;
+	}
 	if (id != CHIP_ID) {
-		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
-		return -ENODEV;
+		dev_err(dev, "Unexpected sensor id(%06x)\n", id);
+		ret = -ENODEV;
+		goto err_standby;
 	}
 
-	dev_info(dev, "Detected OV%06x sensor\n", CHIP_ID);
+	dev_info(dev, "Detected SC%06x sensor\n", id);
+	ret = 0;
 
-	return 0;
+err_standby:
+	/* Best-effort return to standby after the ID-read stream on. */
+	if (sc2336p_write_reg(sc2336p->client, SC2336P_REG_CTRL_MODE,
+			      SC2336P_REG_VALUE_08BIT,
+			      SC2336P_MODE_SW_STANDBY) && !ret)
+		dev_warn(dev, "Write SW_STANDBY failed\n");
+	return ret;
 }
 
 static int sc2336p_configure_regulators(struct sc2336p *sc2336p)
@@ -1428,10 +1458,9 @@ static int sc2336p_probe(struct i2c_client *client,
 	struct v4l2_subdev *sd;
 	char facing[2];
 	int ret;
-	int i, hdr_mode = 0;
 	const char *sync_mode_name = NULL;
 
-	dev_info(dev, "driver sc2336p version: %02x.%02x.%02x",
+	dev_info(dev, "driver sc2336p version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16, (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
 
@@ -1456,28 +1485,29 @@ static int sc2336p_probe(struct i2c_client *client,
 				      &sync_mode_name);
 	if (ret) {
 		sc2336p->sync_mode = NO_SYNC_MODE;
-		dev_err(dev, "could not get sync mode!\n");
+		dev_dbg(dev, "could not get sync mode, using NO_SYNC_MODE\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_EXTERNAL_MASTER_MODE) == 0) {
+		sc2336p->sync_mode = EXTERNAL_MASTER_MODE;
+		dev_info(dev, "sync_mode = [EXTERNAL_MASTER_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_INTERNAL_MASTER_MODE) == 0) {
+		sc2336p->sync_mode = INTERNAL_MASTER_MODE;
+		dev_info(dev, "sync_mode = [INTERNAL_MASTER_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_SLAVE_MODE) == 0) {
+		sc2336p->sync_mode = SLAVE_MODE;
+		dev_info(dev, "sync_mode = [SLAVE_MODE]\n");
+	} else if (strcmp(sync_mode_name, RKMODULE_SOFT_SYNC_MODE) == 0) {
+		sc2336p->sync_mode = SOFT_SYNC_MODE;
+		dev_info(dev, "sync_mode = [SOFT_SYNC_MODE]\n");
 	} else {
-		if (strcmp(sync_mode_name, RKMODULE_SOFT_SYNC_MODE) == 0) {
-			sc2336p->sync_mode = SOFT_SYNC_MODE;
-			dev_info(dev, "sync_mode = [SOFT_SYNC_MODE]\n");
-		} else {
-			dev_info(dev, "sync_mode = [NO_SYNC_MODE]\n");
-		}
+		sc2336p->sync_mode = NO_SYNC_MODE;
+		dev_info(dev, "sync_mode = [NO_SYNC_MODE]\n");
 	}
 
 	sc2336p->is_thunderboot =
 		IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_THUNDER_BOOT_ISP);
 
 	sc2336p->client = client;
-	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-		if (hdr_mode == supported_modes[i].hdr_mode) {
-			sc2336p->cur_mode = &supported_modes[i];
-			break;
-		}
-	}
-	if (i == ARRAY_SIZE(supported_modes))
-		sc2336p->cur_mode = &supported_modes[0];
+	sc2336p->cur_mode = &supported_modes[0];
 
 	sc2336p->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc2336p->xvclk)) {
@@ -1568,13 +1598,23 @@ static int sc2336p_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc2336p->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc2336p->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc2336p->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -1600,6 +1640,13 @@ static int sc2336p_remove(struct i2c_client *client)
 #endif
 	v4l2_ctrl_handler_free(&sc2336p->ctrl_handler);
 	mutex_destroy(&sc2336p->mutex);
+
+	if (sc2336p->is_tb_ref_held) {
+		sc2336p->is_tb_ref_held = false;
+		/* Allow __sc2336p_power_off() to run the full teardown. */
+		sc2336p->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
 
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
