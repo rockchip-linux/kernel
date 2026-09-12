@@ -136,6 +136,10 @@ struct sc2239 {
  * max_framerate 30fps
  * mipi_datarate per lane 742.5Mbps, 1 lane
  */
+/* Setting:
+ * cleaned_0x34_SC2239_MIPI_24Minput_1lane_10bit_742.5Mbps_1920x1080_30fps_non_
+ * continue_mode.ini
+ */
 static const struct regval sc2239_global_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},

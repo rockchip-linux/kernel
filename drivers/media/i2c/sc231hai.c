@@ -394,7 +394,11 @@ static __maybe_unused const struct regval sc231hai_linear_10_640x480_regs[] = {
 /*
  * Xclk 27Mhz
  * max_framerate 60fps
- * mipi_datarate per lane 371.25Mbps, 2lane
+ * mipi_datarate per lane 742.5Mbps, 2lane
+ */
+/* Setting:
+ * adapted from SC231AI Cleaned_0x02_FT_SC231AI_MIPI_27Minput_2lane_742.5Mbps_
+ * 10bit_1920x1080_60fps.ini
  */
 static const struct regval sc231hai_linear_10_1920x1080_60fps_regs[] = {
 	{0x0103, 0x01},

@@ -193,6 +193,10 @@ static const struct regval sc4336p_global_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 630Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x05_SC4336P_MIPI_24Minput_2lane_10bit_630Mbps_2560x1440_30fps_
+ * internal_LDO_1.35v.ini
+ */
 static const struct regval sc4336p_linear_10_2560x1440_regs[] = {
 	{0x0103, 0x01},
 	{0x36e9, 0x80},

@@ -187,6 +187,10 @@ static const struct regval sc431hai_global_regs[] = {
  * mipi_datarate per lane 630Mbps, 2lane
  * binning to 1280x720
  */
+/* Setting:
+ * adapted from SC431AI Cleaned_0x08_SC431AI_MIPI_24Minput_2Lane_10bit_630Mbps_
+ * 1280x720_112fps_hsub_vbin_external.ini
+ */
 static const struct regval sc431hai_linear_10_1280x720_112fps_regs[] = {
 	{0x0100, 0x00},
 	{0x36e9, 0x80},
@@ -352,6 +356,10 @@ static const struct regval sc431hai_linear_10_1280x720_112fps_regs[] = {
  * Xclk 24Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 630Mbps, 2lane
+ */
+/* Setting:
+ * adapted from SC431AI Cleaned_0x07_SC431AI_MIPI_24Minput_2Lane_10bit_630Mbps_
+ * 2560x1440_30fps_external.ini
  */
 static const struct regval sc431hai_linear_10_2560x1440_30fps_regs[] = {
 	{0x0100, 0x00},

@@ -223,9 +223,13 @@ static const struct regval sc200ai_global_regs[] = {
 };
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  * max_framerate 60fps
- * mipi_datarate per lane 1008Mbps, 4lane
+ * mipi_datarate per lane 742.5Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x01_FT_SC200AI_MIPI_27Minput_742.5Mbps_2lane_10bit_1920x1080_
+ * 60fps.ini
  */
 static const struct regval sc200ai_linear_10_1920x1080_60fps_regs[] = {
 	{0x0103, 0x01},
@@ -369,6 +373,10 @@ static const struct regval sc200ai_linear_10_1920x1080_60fps_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 371.25Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x03_FT_SC200AI_MIPI_27MInput_371.25Mbps_2lane_10bit_1920x1080_
+ * 30fps.ini
+ */
 static const struct regval sc200ai_linear_10_1920x1080_30fps_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -476,6 +484,10 @@ static const struct regval sc200ai_linear_10_1920x1080_30fps_regs[] = {
  * Xclk 27Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 742.5Mbps, HDR 2lane
+ */
+/* Setting:
+ * cleaned_0x02_SC200AI_MIPI_27Minput_742.5Mbps_2lane_10bit_1920x1080_30fps_
+ * SHDR_VC.ini
  */
 static const struct regval sc200ai_hdr_10_1920x1080_regs[] = {
 	{0x0103, 0x01},
@@ -679,6 +691,10 @@ static __maybe_unused const struct regval sc200ai_interal_sync_slaver_stop_regs[
  * Xclk 27Mhz
  * max_framerate 120fps
  * mipi_datarate per lane 371.25Mbps, 2lane liear
+ */
+/* Setting:
+ * cleaned_0x4e_SC200AI_MIPI_27Minput_371.25Mbps_2lane_10bit_960x540_120fps_
+ * hbin_vbin.ini
  */
 static const struct regval sc200ai_linear_10_960x540_120fps_regs[] = {
 	{0x0103, 0x01},

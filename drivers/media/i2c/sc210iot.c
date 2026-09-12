@@ -173,6 +173,10 @@ static const s64 link_freq_menu_items[] = {
  * pixel_line_total=2200 line_frame_total=1125
  * row_time=29.62us frame_rate=30fps
  */
+/* Source setting (unverified against 0x301f):
+ * cleaned_0x01_FT_SC210IoT_MIPI_27Minput_2lane_371.25Mbps_10bit_1920x1080_
+ * 30fps.ini
+ */
 static const struct reg_sequence sc210iot_1080p_liner_30fps_settings[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},

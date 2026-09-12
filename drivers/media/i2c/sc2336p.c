@@ -35,10 +35,10 @@
 
 #define SC2336P_LANES 2
 #define SC2336P_BITS_PER_SAMPLE 10
-#define SC2336P_LINK_FREQ_405 202500000
+#define SC2336P_LINK_FREQ_371 185625000
 
-#define PIXEL_RATE_WITH_405M_10BIT                                             \
-	(SC2336P_LINK_FREQ_405 * 2 * SC2336P_LANES / SC2336P_BITS_PER_SAMPLE)
+#define PIXEL_RATE_WITH_371M_10BIT                                             \
+	(SC2336P_LINK_FREQ_371 * 2 * SC2336P_LANES / SC2336P_BITS_PER_SAMPLE)
 
 #define CHIP_ID 0x9b3a
 #define SC2336P_REG_CHIP_ID 0x3107
@@ -166,9 +166,13 @@ struct sc2336p {
 #define to_sc2336p(sd) container_of(sd, struct sc2336p, subdev)
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  * max_framerate 30fps
- * mipi_datarate per lane 405Mbps, 2lane
+ * mipi_datarate per lane 371.25Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x02_SC2336P_MIPI_27Minput_2Lane_371.25Mbps_10bit_1920x1080_30fps_
+ * internal.ini
  */
 static const struct regval sc2336p_linear_10_1920x1080_30fps_regs[] = {
 	{ 0x0103, 0x01 },
@@ -327,7 +331,7 @@ static const struct sc2336p_mode supported_modes[] = {
 };
 
 static const s64 link_freq_menu_items[] = {
-	SC2336P_LINK_FREQ_405,
+	SC2336P_LINK_FREQ_371,
 };
 
 static const char *const sc2336p_test_pattern_menu[] = {
@@ -1339,7 +1343,7 @@ static int sc2336p_initialize_controls(struct sc2336p *sc2336p)
 			 SC2336P_BITS_PER_SAMPLE * 2 * SC2336P_LANES;
 	sc2336p->pixel_rate =
 		v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0,
-				  PIXEL_RATE_WITH_405M_10BIT, 1,
+				  PIXEL_RATE_WITH_371M_10BIT, 1,
 				  dst_pixel_rate);
 	if (sc2336p->pixel_rate)
 		sc2336p->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;

@@ -156,6 +156,10 @@ struct sc501ai {
  * max_framerate 30fps
  * mipi_datarate per lane 792Mbps, 2lane
  */
+/* Setting:
+ * adapted from SC500AI cleaned_0x0b_SC500AI_27MInput_MIPI_2lane_792Mbps_10bit_
+ * 2880x1616_30fps.ini
+ */
 static const struct regval sc501ai_linear_10_2880x1616_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},

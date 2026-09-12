@@ -344,6 +344,10 @@ static const struct regval sc301iot_linear_10_2048x1536_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 1080Mbps, HDR 2lane
  */
+/* Setting:
+ * cleaned_0x12_SC301IOT_MIPI_24Minput_2lane_10bit_1080Mbps_2048x1536_30fps_
+ * SHDR_VC.ini
+ */
 static const struct regval sc301iot_hdr_10_2048x1536_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},

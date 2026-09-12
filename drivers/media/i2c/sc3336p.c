@@ -185,6 +185,10 @@ static const struct regval sc3336p_global_regs[] = {
  * max_framerate 60fps
  * mipi_datarate per lane 255Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x04_SC3336p_MIPI_24Minput_2Lane_10bit_255Mbps_1152x648_60.006fps_
+ * hbin_vbin.ini
+ */
 static const struct regval sc3336p_linear_10_1152x648_60fps_regs[] = {
 	{0x0103, 0x01},
 	{0x301f, 0x04},
@@ -396,6 +400,9 @@ static const struct regval sc3336p_linear_10_1152x648_60fps_regs[] = {
  * Xclk 24Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 495Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x02_SC3336p_MIPI_24Minput_2Lane_10bit_495Mbps_2304x1296_30fps.ini
  */
 static const struct regval sc3336p_linear_10_2304x1296_30fps_regs[] = {
 	{0x0103, 0x01},

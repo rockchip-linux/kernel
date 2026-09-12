@@ -141,6 +141,9 @@ struct sc031gs {
  * max_framerate 120fps
  * mipi_datarate per lane 720Mbps
  */
+/* Source setting (unverified against 0x301f):
+ * SC031GS_MIPI_24Minput_720Mbps_1lane_120fps.ini
+ */
 static const struct regval sc031gs_global_regs[] = {
 #ifdef DVP_INTERFACE
 	{0x0100, 0x00},

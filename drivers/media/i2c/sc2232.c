@@ -149,6 +149,9 @@ struct sc2232 {
 
 #define to_sc2232(sd) container_of(sd, struct sc2232, subdev)
 
+/* Source setting (unverified against 0x301f):
+ * Sc2232_mipi_2lane_1080p_371.25Mbps_30fps.ini
+ */
 static const struct regval sc2232_linear10bit_1920x1080_regs[] = {
 	{0x0103,0x01},
 	{0x0100,0x00},

@@ -190,6 +190,10 @@ static const struct regval sc230ai_global_regs[] = {
 	{REG_NULL, 0x00},
 };
 
+/* Setting:
+ * cleaned_0x2d_SC230AI_MIPI_27Minput_2lane_371.25Mbps_10bit_640x480_120.101fps_
+ * hbin_vbin.ini
+ */
 static const struct regval sc230ai_linear_10_640x480_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -384,6 +388,10 @@ static const struct regval sc230ai_linear_10_640x480_regs[] = {
  * Xclk 27Mhz
  * max_framerate 25fps
  * mipi_datarate per lane 371.25Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x01_FT_SC230AI_MIPI_27Minput_2lane_371.25Mbps_10bit_1920x1080_
+ * 25fps.ini
  */
 static const struct regval sc230ai_linear_10_1920x1080_regs[] = {
 	{0x0103, 0x01},

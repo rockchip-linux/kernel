@@ -321,6 +321,9 @@ static const struct regval sc3336_linear_10_2304x1296_25fps_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 510Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x02_SC3336_MIPI_24Minput_2Lane_10bit_510Mbps_2304x1296_30fps.ini
+ */
 static const struct regval sc3336_linear_10_2304x1296_30fps_regs[] = {
 	{0x0103, 0x01},
 	{0x36e9, 0x80},

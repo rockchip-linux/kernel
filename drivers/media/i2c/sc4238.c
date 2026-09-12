@@ -189,6 +189,10 @@ static const struct regval sc4238_global_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 337.5Mbps
  */
+/* Setting:
+ * cleaned_0x9a_SC4238_MIPI_24MInput_337.5Mbps_4lane_10bit_2688x1520_30fps_non_
+ * con.ini
+ */
 static const struct regval sc4238_linear10bit_2688x1520_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -464,6 +468,10 @@ static const struct regval sc4238_linear10bit_2688x1520_regs[] = {
  * Xclk 24Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 720Mbps
+ */
+/* Setting:
+ * cleaned_0x93_SC4238_MIPI_24MInput_720Mbps_4lane_10bit_2688x1520_30fps_VC_HDR_
+ * non_con.ini
  */
 static const struct regval sc4238_hdr10bit_2688x1520_regs[] = {
 	{0x0103, 0x01},
@@ -1055,6 +1063,10 @@ static const struct regval sc4238_linear12bit_2688x1520_regs[] = {
  * Xclk 27Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 405Mbps
+ */
+/* Setting:
+ * cleaned_0x91_SC4238_MIPI_27MInput_405Mbps_4lane_12bit_2560x1440_30fps_non_
+ * con.ini
  */
 static const struct regval sc4238_linear12bit_2560x1440_regs[] = {
 	{0x0103, 0x01},

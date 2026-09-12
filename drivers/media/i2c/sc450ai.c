@@ -232,6 +232,9 @@ static const struct regval sc450ai_global_4lane_regs[] = {
  * max_framerate 60fps
  * mipi_datarate per lane 720Mbps, 4lane
  */
+/* Setting:
+ * cleaned_0x02_FT_SC450AI_MIPI_27MInput_4lane_720Mbps_10bit_60fps_2688x1520.ini
+ */
 static const struct regval sc450ai_linear_10_2688x1520_60fps_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -420,6 +423,9 @@ static const struct regval sc450ai_linear_10_2688x1520_60fps_regs[] = {
  * Xclk 27Mhz
  * max_framerate 60fps
  * mipi_datarate per lane 720Mbps, 4lane
+ */
+/* Setting:
+ * cleaned_0x54_SC450AI_MIPI_27MInput_4lane_720Mbps_10bit_60fps_2560x1440.ini
  */
 static const struct regval sc450ai_linear_10_2560x1440_60fps_regs[] = {
 	{0x0103, 0x01},
@@ -622,6 +628,9 @@ static const struct regval sc450ai_linear_10_2560x1440_60fps_regs[] = {
  * Xclk 27Mhz
  * max_framerate 30fps
  * mipi_datarate per lane 360Mbps, 4lane
+ */
+/* Setting:
+ * cleaned_0x01_FT_SC450AI_MIPI_27MInput_4lane_360Mbps_10bit_30fps_2688x1520.ini
  */
 static const struct regval sc450ai_linear_10_2688x1520_30fps_regs[] = {
 	{0x0103, 0x01},
@@ -1012,6 +1021,10 @@ static const struct regval sc450ai_global_regs_2lane[] = {
  * mipi_datarate per lane 720Mbps, 2lane
  * binning to 1344x760
  */
+/* Setting:
+ * Cleaned_0x75_SC450AI_MIPI_27MInput_2lane_720Mbps_10bit_120.192fps_1344x760_
+ * hsub_vbin.ini
+ */
 static const struct regval sc450ai_linear_10_1344x760_120fps_2lane_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -1206,6 +1219,9 @@ static const struct regval sc450ai_linear_10_1344x760_120fps_2lane_regs[] = {
  * Xclk 27Mhz
  * max_framerate 50fps
  * mipi_datarate per lane 1080Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x33_SC450AI_MIPI_27MInput_2lane_1080Mbps_10bit_50fps_2560x1440.ini
  */
 static const struct regval sc450ai_linear_10_2560x1440_50fps_2lane_regs[] = {
 	{0x0103, 0x01},
@@ -1412,6 +1428,9 @@ static const struct regval sc450ai_linear_10_2560x1440_50fps_2lane_regs[] = {
  * max_framerate 30fps
  * mipi_datarate per lane 720Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x3c_SC450AI_MIPI_27MInput_2lane_720Mbps_10bit_30fps_2688x1520.ini
+ */
 static const struct regval sc450ai_linear_10_2688x1520_30fps_2lane_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},
@@ -1601,6 +1620,10 @@ static const struct regval sc450ai_linear_10_2688x1520_30fps_2lane_regs[] = {
  * max_framerate 30fps
  * hdr2
  * mipi_datarate per lane 720Mbps, 4lane
+ */
+/* Setting:
+ * Cleaned_0x8f_SC450AI_MIPI_27MInput_4lane_720Mbps_10bit_2-exp_SHDR_VC_30fps_
+ * 2688x1520.ini
  */
 static const struct regval sc450ai_hdr2_10_2688x1520_30fps_regs[] = {
 	{0x0103, 0x01},

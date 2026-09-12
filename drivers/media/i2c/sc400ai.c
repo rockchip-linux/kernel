@@ -455,6 +455,10 @@ static const struct regval sc400ai_linear_10_2560x1440_2lane_regs[] = {
  * max_framerate 15fps
  * mipi_datarate per lane 630Mbps, 2lane
  */
+/* Setting:
+ * cleaned_0x44_SC400AI_MIPI_27Minput_2lane_630Mbps_10bit_2560x1440_15fps_VC_
+ * SHDR.ini
+ */
 static const struct regval sc400ai_hdr_15fps_10_2560x1440_2lane_regs[] = {
 	{0x0103, 0x01},
 	{0x0100, 0x00},

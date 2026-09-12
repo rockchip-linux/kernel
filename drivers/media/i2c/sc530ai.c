@@ -528,9 +528,12 @@ static const struct regval sc530ai_hdr_10_30fps_2880x1620_4lane_regs[] = {
 };
 
 /*
- * Xclk 24Mhz
+ * Xclk 27Mhz
  * max_framerate 30fps
- * mipi_datarate per lane 1008Mbps, 2lane
+ * mipi_datarate per lane 936Mbps, 2lane
+ */
+/* Setting:
+ * cleaned_0x42_SC530AI_27Minput_936Mbps_2lane_10bit_2880x1620_30fps.ini
  */
 static const struct regval sc530ai_10_30fps_2880x1620_2lane_regs[] = {
 	{0x0103, 0x01},
