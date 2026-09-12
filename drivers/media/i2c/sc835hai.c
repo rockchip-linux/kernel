@@ -11,7 +11,6 @@
  *
  */
 
-// #define DEBUG
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -20,7 +19,6 @@
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
-#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
@@ -35,18 +33,12 @@
 
 #define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x04)
 
-#ifndef V4L2_CID_DIGITAL_GAIN
-#define V4L2_CID_DIGITAL_GAIN		V4L2_CID_GAIN
-#endif
-
 #define MIPI_FREQ_468M			468000000
 
 #define SC835HAI_MAX_PIXEL_RATE	(MIPI_FREQ_468M / 10 * 2 * SC835HAI_4LANES)
-#define OF_CAMERA_HDR_MODE		"rockchip,camera-hdr-mode"
 
 #define SC835HAI_XVCLK_FREQ_24M		24000000
 
-/* TODO: Get the real chip id from reg */
 #define CHIP_ID				0xC170
 #define SC835HAI_REG_CHIP_ID		0x3107
 
@@ -64,11 +56,6 @@
 #define SC835HAI_REG_EXP_LONG_M		0x3e01    //[7:0]
 #define SC835HAI_REG_EXP_LONG_L		0x3e02    //[7:4]
 
-//short exposure  //for hdr
-#define SC835HAI_REG_EXP_SF_H		0x3e22
-#define SC835HAI_REG_EXP_SF_M		0x3e04    //[7:0]
-#define SC835HAI_REG_EXP_SF_L		0x3e05    //[7:4]
-
 #define SC835HAI_FETCH_EXP_H(VAL)	(((VAL) >> 12) & 0xF)
 #define SC835HAI_FETCH_EXP_M(VAL)	(((VAL) >> 4) & 0xFF)
 #define SC835HAI_FETCH_EXP_L(VAL)	(((VAL) & 0xF) << 4)
@@ -80,22 +67,12 @@
 #define SC835HAI_REG_AGAIN_FINE		0x3e09
 #define SC835HAI_REG_DGAIN_FINE		0x3e07
 
-//short fram gain reg
-#define SC835HAI_SF_REG_AGAIN		0x3e12
-#define SC835HAI_SF_REG_AGAIN_FINE	0x3e13
-#define SC835HAI_SF_REG_DGAIN		0x3e10
-
-#define SC835HAI_GAIN_MIN		0x20	//1.000 = 32 * 1/32
-#define SC835HAI_GAIN_MAX		(48 * 4 * 32)   /*need_view   47.25*3.938*32=5954  */
+#define SC835HAI_GAIN_MIN		0x20	/* 1.000 = 32 * 1/32 */
+#define SC835HAI_GAIN_MAX		(48384 * 4 / 32)	/* 6048, last entry of gain table */
 #define SC835HAI_GAIN_STEP		1
 #define SC835HAI_GAIN_DEFAULT		0x40
 
 #define SC835HAI_REG_VTS		0x320e
-
-//group hold
-#define SC835HAI_GROUP_UPDATE_ADDRESS		0x3800
-#define SC835HAI_GROUP_UPDATE_START_DATA	0x00
-#define SC835HAI_GROUP_UPDATE_LAUNCH		0x30
 
 #define SC835HAI_SOFTWARE_RESET_REG	0x0103
 #define SC835HAI_REG_TEST_PATTERN	0x4501
@@ -109,18 +86,21 @@
 
 #define SC835HAI_REG_VALUE_08BIT	1
 #define SC835HAI_REG_VALUE_16BIT	2
-#define SC835HAI_REG_VALUE_24BIT	3
 
 #define SC835HAI_4LANES			4
 
-#define ENABLE_NR			1
-#define SC835HAI_LGAIN			0
-#define SC835HAI_SGAIN			1
+#define SC835HAI_ENABLE_NR		1
+#define SC835HAI_REG_NR_CTRL		0x363c
+#define SC835HAI_NR_LOW_GAIN		0x05
+#define SC835HAI_NR_HIGH_GAIN		0x07
 
 #define OF_CAMERA_PINCTRL_STATE_DEFAULT	"rockchip,camera_default"
 #define OF_CAMERA_PINCTRL_STATE_SLEEP	"rockchip,camera_sleep"
 #define OF_CAMERA_HDR_MODE		"rockchip,camera-hdr-mode"
 #define SC835HAI_NAME			"sc835hai"
+
+#define SC835HAI_REG_MIPI_LANE_CTRL	0x3018
+#define SC835HAI_REG_MIPI_CTRL		0x3019
 
 static const char *const sc835hai_supply_names[] = {
 	"dvdd",		// Digital core power
@@ -166,7 +146,6 @@ struct sc835hai {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl	*exposure;
 	struct v4l2_ctrl	*anal_a_gain;
-	struct v4l2_ctrl	*digi_gain;
 	struct v4l2_ctrl	*hblank;
 	struct v4l2_ctrl	*vblank;
 	struct v4l2_ctrl	*test_pattern;
@@ -183,10 +162,11 @@ struct sc835hai {
 	const char		*module_name;
 	const char		*len_name;
 	u32			cur_vts;
-	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
-	struct preisp_hdrae_exp_s init_hdrae_exp;
+	bool			is_regulators_enabled;
 	struct cam_sw_info	*cam_sw_info;
 };
 
@@ -406,9 +386,9 @@ static const struct sc835hai_mode supported_modes[] = {
 		},
 		.exp_def = 0x08c0,
 		// .hts_def = 0x0226 * 5 - 0x180,
-		.hts_def = 0x07e9,
+		/* 0x320c/d holds half of the real HTS, same as sc438hai */
+		.hts_def = 0x07e9 * 2,
 		.vts_def = 0x08ca,
-		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.reg_list = sc835hai_linear10bit_3840x2160_regs,
 		.hdr_mode = NO_HDR,
 		.mipi_freq_idx = 0,
@@ -423,10 +403,7 @@ static const u32 bus_code[] = {
 
 static const char *const sc835hai_test_pattern_menu[] = {
 	"Disabled",
-	"Vertical Color Bar Type 1",
-	"Vertical Color Bar Type 2",
-	"Vertical Color Bar Type 3",
-	"Vertical Color Bar Type 4"
+	"Enabled",
 };
 
 static const s64 link_freq_items[] = {
@@ -537,8 +514,8 @@ sc835hai_find_best_fit(struct sc835hai *sc835hai, struct v4l2_subdev_format *fmt
 			break;
 		}
 	}
-	dev_info(&sc835hai->client->dev, "%s: cur_best_fit(%d)",
-		 __func__, cur_best_fit);
+	dev_dbg(&sc835hai->client->dev, "%s: cur_best_fit(%d)\n",
+		__func__, cur_best_fit);
 
 	return &supported_modes[cur_best_fit];
 }
@@ -547,8 +524,8 @@ static void sc835hai_change_mode(struct sc835hai *sc835hai, const struct sc835ha
 {
 	sc835hai->cur_mode = mode;
 	sc835hai->cur_vts = sc835hai->cur_mode->vts_def;
-	dev_info(&sc835hai->client->dev, "set fmt: cur_mode: %dx%d, hdr: %d\n",
-		 mode->width, mode->height, mode->hdr_mode);
+	dev_dbg(&sc835hai->client->dev, "set fmt: cur_mode: %dx%d, hdr: %d\n",
+		mode->width, mode->height, mode->hdr_mode);
 }
 
 static int sc835hai_set_fmt(struct v4l2_subdev *sd,
@@ -584,8 +561,8 @@ static int sc835hai_set_fmt(struct v4l2_subdev *sd,
 					 SC835HAI_VTS_MAX - mode->height,
 					 1, vblank_def);
 		__v4l2_ctrl_s_ctrl(sc835hai->link_freq, mode->mipi_freq_idx);
-		pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] /
-			     mode->bpp * 2 * SC835HAI_4LANES;
+		pixel_rate = div_u64((u64)link_freq_items[mode->mipi_freq_idx] *
+			     2 * SC835HAI_4LANES, mode->bpp);
 		__v4l2_ctrl_s_ctrl_int64(sc835hai->pixel_rate, pixel_rate);
 		sc835hai->cur_fps = mode->max_fps;
 		sc835hai->cur_vts = mode->vts_def;
@@ -719,9 +696,7 @@ static int sc835hai_s_frame_interval(struct v4l2_subdev *sd,
 	s64 h_blank, vblank_def;
 	u64 pixel_rate = 0;
 	int fps;
-
-	if (sc835hai->streaming)
-		return -EBUSY;
+	int ret = 0;
 
 	if (fi->pad != 0)
 		return -EINVAL;
@@ -730,11 +705,19 @@ static int sc835hai_s_frame_interval(struct v4l2_subdev *sd,
 		v4l2_err(sd, "error param, check interval param\n");
 		return -EINVAL;
 	}
+
+	mutex_lock(&sc835hai->mutex);
+	if (sc835hai->streaming) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	fps = DIV_ROUND_CLOSEST(fract->denominator, fract->numerator);
 	mode = sc835hai_find_mode(sc835hai, fps);
-	if (mode == NULL) {
+	if (!mode) {
 		v4l2_err(sd, "couldn't match fi\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
 
 	sc835hai->cur_mode = mode;
@@ -747,13 +730,15 @@ static int sc835hai_s_frame_interval(struct v4l2_subdev *sd,
 				 SC835HAI_VTS_MAX - mode->height,
 				 1, vblank_def);
 	__v4l2_ctrl_s_ctrl(sc835hai->link_freq, mode->mipi_freq_idx);
-	pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] /
-		     mode->bpp * 2 * SC835HAI_4LANES;
+	pixel_rate = div_u64((u64)link_freq_items[mode->mipi_freq_idx] * 2 *
+			     SC835HAI_4LANES, mode->bpp);
 	__v4l2_ctrl_s_ctrl_int64(sc835hai->pixel_rate, pixel_rate);
 	sc835hai->cur_fps = mode->max_fps;
 	sc835hai->cur_vts = mode->vts_def;
 
-	return 0;
+unlock:
+	mutex_unlock(&sc835hai->mutex);
+	return ret;
 }
 
 static int sc835hai_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad_id,
@@ -789,8 +774,7 @@ static void sc835hai_get_module_inf(struct sc835hai *sc835hai,
 	strscpy(inf->base.lens, sc835hai->len_name, sizeof(inf->base.lens));
 }
 
-/* mode: 0 = lgain  1 = sgain */
-static int sc835hai_set_gain_reg(struct sc835hai *sc835hai, u32 gain, int mode)
+static int sc835hai_set_gain_reg(struct sc835hai *sc835hai, u32 gain)
 {
 	u8 Coarse_gain = 1, DIG_gain = 1;
 	u32 Dcg_gainx1000 = 1, ANA_Fine_gainx32 = 1;
@@ -805,51 +789,51 @@ static int sc835hai_set_gain_reg(struct sc835hai *sc835hai, u32 gain, int mode)
 	else if (gain > SC835HAI_GAIN_MAX * 32)
 		gain = SC835HAI_GAIN_MAX * 32;
 
-	//again
-	if (gain < 1536) {		/* start again 1.0x --1.5x  1.5*1024 = */
+	/* analogue gain stages */
+	if (gain < 1536) {		/* 1.0x -- 1.5x */
 		Dcg_gainx1000 = 1000;
 		Coarse_gain = 1;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x00;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 3072) {	/* 1.5x ~ 3.0x  1024 * 3.0 = 3481*/
+	} else if (gain < 3072) {	/* 1.5x ~ 3.0x */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 1;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x80;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 6144) {	/* 3.0x ~ 6.0x  1024 * 6.0 = 6144*/
+	} else if (gain < 6144) {	/* 3.0x ~ 6.0x */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 2;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x81;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 12288) {	/* 6.0x ~ 12.0x  1024 * 12 = 12288*/
+	} else if (gain < 12288) {	/* 6.0x ~ 12.0x */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 4;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x83;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 24576) {	/* 12.0x ~ 24.0x  1024 * 24 = 24576*/
+	} else if (gain < 24576) {	/* 12.0x ~ 24.0x */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 8;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x87;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain <= 48384) {	/* 24.0x ~ 47.25x  1024 * 47.25 = 48384*/
-		// End again
+	} else if (gain < 48384) {	/* 24.0x ~ 47.25x */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 16;
 		DIG_gain = 1;
 		Coarse_gain_reg = 0x8f;
 		DIG_gain_reg = 0x0;
 		DIG_Fine_gain_reg = 0x80;
-	} else if (gain < 48384 * 2) {         // start dgain
+	} else if (gain < 48384 * 2) {
+		/* start dgain 1x, ANA fine maxed */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 16;
 		DIG_gain = 1;
@@ -857,7 +841,8 @@ static int sc835hai_set_gain_reg(struct sc835hai *sc835hai, u32 gain, int mode)
 		Coarse_gain_reg = 0x8f;
 		DIG_gain_reg = 0x0;
 		ANA_Fine_gain_reg = 0x3f;
-	} else if (gain <= 48384 * 4) {
+	} else {
+		/* dgain 2x .. max (GAIN_MAX) */
 		Dcg_gainx1000 = 1500;
 		Coarse_gain = 16;
 		DIG_gain = 2;
@@ -876,45 +861,52 @@ static int sc835hai_set_gain_reg(struct sc835hai *sc835hai, u32 gain, int mode)
 		val = div_u64(1000ULL * gain, (Dcg_gainx1000 * Coarse_gain));
 		ANA_Fine_gain_reg = div_u64(val, 32);
 	} else if (gain < 48384 * 4) {
-		val = div_u64(8000ULL * gain, (Dcg_gainx1000 * Coarse_gain * DIG_gain));
-		DIG_Fine_gain_reg = div_u64(val, ANA_Fine_gainx32);
+		/*
+		 * DIG fine uses 1/128 steps (0x80 == 1.0x). Factor *2 so
+		 * dig_fine stays in 0x80..0xFF instead of wrapping as u8.
+		 */
+		val = div_u64(8000ULL * gain,
+				  (Dcg_gainx1000 * Coarse_gain * DIG_gain));
+		val = div_u64(val, ANA_Fine_gainx32 * 2);
+		if (val > 0xff)
+			val = 0xff;
+		DIG_Fine_gain_reg = val;
 	} else {
-		DIG_Fine_gain_reg = 0x80;
+		DIG_Fine_gain_reg = 0xff;
 	}
 
-	if (mode == SC835HAI_LGAIN) {
-		ret = sc835hai_write_reg(sc835hai->client,
-					 SC835HAI_REG_DGAIN,
-					 SC835HAI_REG_VALUE_08BIT,
-					 DIG_gain_reg & 0xF);
-		ret |= sc835hai_write_reg(sc835hai->client,
-					  SC835HAI_REG_DGAIN_FINE,
-					  SC835HAI_REG_VALUE_08BIT,
-					  DIG_Fine_gain_reg);
-		ret |= sc835hai_write_reg(sc835hai->client,
-					  SC835HAI_REG_AGAIN,
-					  SC835HAI_REG_VALUE_08BIT,
-					  Coarse_gain_reg);
-		ret |= sc835hai_write_reg(sc835hai->client,
-					  SC835HAI_REG_AGAIN_FINE,
-					  SC835HAI_REG_VALUE_08BIT,
-					  ANA_Fine_gain_reg);
+	ret = sc835hai_write_reg(sc835hai->client,
+				 SC835HAI_REG_DGAIN,
+				 SC835HAI_REG_VALUE_08BIT,
+				 DIG_gain_reg & 0xF);
+	ret |= sc835hai_write_reg(sc835hai->client,
+				  SC835HAI_REG_DGAIN_FINE,
+				  SC835HAI_REG_VALUE_08BIT,
+				  DIG_Fine_gain_reg);
+	ret |= sc835hai_write_reg(sc835hai->client,
+				  SC835HAI_REG_AGAIN,
+				  SC835HAI_REG_VALUE_08BIT,
+				  Coarse_gain_reg);
+	ret |= sc835hai_write_reg(sc835hai->client,
+				  SC835HAI_REG_AGAIN_FINE,
+				  SC835HAI_REG_VALUE_08BIT,
+				  ANA_Fine_gain_reg);
+	if (SC835HAI_ENABLE_NR) {
+		if (gain < 1536)
+			ret |= sc835hai_write_reg(sc835hai->client,
+						  SC835HAI_REG_NR_CTRL,
+						  SC835HAI_REG_VALUE_08BIT,
+						  SC835HAI_NR_LOW_GAIN);
+		else
+			ret |= sc835hai_write_reg(sc835hai->client,
+						  SC835HAI_REG_NR_CTRL,
+						  SC835HAI_REG_VALUE_08BIT,
+						  SC835HAI_NR_HIGH_GAIN);
 	}
-#if ENABLE_NR
-	if (gain < 1536)
-		ret |= sc835hai_write_reg(sc835hai->client,
-					  0x363c,
-					  SC835HAI_REG_VALUE_08BIT,
-					  0x05);
-	else
-		ret |= sc835hai_write_reg(sc835hai->client,
-					  0x363c,
-					  SC835HAI_REG_VALUE_08BIT,
-					  0x07);
-#endif
 	dev_dbg(&sc835hai->client->dev,
 		"recv_gain:%d set again 0x%x, again_fine 0x%x, set dgain 0x%x, dgain_fine 0x%x\n",
-		gain / 16, Coarse_gain_reg, ANA_Fine_gain_reg, DIG_gain_reg, DIG_Fine_gain_reg);
+		gain / 32, Coarse_gain_reg, ANA_Fine_gain_reg, DIG_gain_reg,
+		DIG_Fine_gain_reg);
 	return ret;
 }
 
@@ -945,9 +937,6 @@ static long sc835hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 
 	switch (cmd) {
 	case PREISP_CMD_SET_HDRAE_EXP:
-		/*
-		 * ret = sc835hai_set_hdrae(sc835hai, arg);
-		 */
 		if (sc835hai->cam_sw_info)
 			memcpy(&sc835hai->cam_sw_info->hdr_ae, (struct preisp_hdrae_exp_s *)(arg),
 			       sizeof(struct preisp_hdrae_exp_s));
@@ -955,8 +944,11 @@ static long sc835hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 
 	case RKMODULE_SET_HDR_CFG:
 		hdr_cfg = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr_cfg->hdr_mode == sc835hai->cur_mode->hdr_mode)
+		mutex_lock(&sc835hai->mutex);
+		if (hdr_cfg->hdr_mode == sc835hai->cur_mode->hdr_mode) {
+			mutex_unlock(&sc835hai->mutex);
 			return 0;
+		}
 		w = sc835hai->cur_mode->width;
 		h = sc835hai->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc835hai->cur_mode->max_fps.denominator,
@@ -993,8 +985,8 @@ static long sc835hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 						 SC835HAI_VTS_MAX - mode->height,
 						 1, h);
 			__v4l2_ctrl_s_ctrl(sc835hai->link_freq, mode->mipi_freq_idx);
-			pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] /
-				     mode->bpp * 2 * SC835HAI_4LANES;
+			pixel_rate = div_u64((u64)link_freq_items[mode->mipi_freq_idx] *
+				     2 * SC835HAI_4LANES, mode->bpp);
 			__v4l2_ctrl_s_ctrl_int64(sc835hai->pixel_rate,
 						 pixel_rate);
 			sc835hai->cur_fps = mode->max_fps;
@@ -1002,6 +994,7 @@ static long sc835hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			dev_info(&sc835hai->client->dev,
 				 "sensor mode: %d\n", mode->hdr_mode);
 		}
+		mutex_unlock(&sc835hai->mutex);
 		break;
 	case RKMODULE_GET_MODULE_INFO:
 		sc835hai_get_module_inf(sc835hai, (struct rkmodule_inf *)arg);
@@ -1017,20 +1010,22 @@ static long sc835hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		stream = *((u32 *)arg);
 
 		if (stream) {
-			ret = sc835hai_write_reg(sc835hai->client, 0x3019,
+			/* mipi clk on */
+			ret = sc835hai_write_reg(sc835hai->client, SC835HAI_REG_MIPI_CTRL,
 						 SC835HAI_REG_VALUE_08BIT,
 						 0xf0);
-			ret |= sc835hai_write_reg(sc835hai->client, 0x3018,
+			ret |= sc835hai_write_reg(sc835hai->client, SC835HAI_REG_MIPI_LANE_CTRL,
 						  SC835HAI_REG_VALUE_08BIT,
 						  0x7a);
 			ret |= sc835hai_write_reg(sc835hai->client, SC835HAI_REG_CTRL_MODE,
 						  SC835HAI_REG_VALUE_08BIT,
 						  SC835HAI_MODE_STREAMING);
 		} else {
-			ret = sc835hai_write_reg(sc835hai->client, 0x3018,
+			/* mipi clk off */
+			ret = sc835hai_write_reg(sc835hai->client, SC835HAI_REG_MIPI_LANE_CTRL,
 						 SC835HAI_REG_VALUE_08BIT,
 						 0x7f);
-			ret |= sc835hai_write_reg(sc835hai->client, 0x3019,
+			ret |= sc835hai_write_reg(sc835hai->client, SC835HAI_REG_MIPI_CTRL,
 						  SC835HAI_REG_VALUE_08BIT,
 						  0xff);
 			ret |= sc835hai_write_reg(sc835hai->client, SC835HAI_REG_CTRL_MODE,
@@ -1058,14 +1053,11 @@ static long sc835hai_compat_ioctl32(struct v4l2_subdev *sd,
 {
 	void __user *up = compat_ptr(arg);
 	struct rkmodule_inf *inf;
-	struct rkmodule_awb_cfg *cfg;
 	struct rkmodule_hdr_cfg *hdr;
 	struct preisp_hdrae_exp_s *hdrae;
 	struct rkmodule_channel_info *ch_info;
 	long ret;
-	u32  stream;
-	u32 brl = 0;
-	struct rkmodule_csi_dphy_param *dphy_param;
+	u32 stream;
 
 	switch (cmd) {
 	case RKMODULE_GET_MODULE_INFO:
@@ -1083,20 +1075,6 @@ static long sc835hai_compat_ioctl32(struct v4l2_subdev *sd,
 			}
 		}
 		kfree(inf);
-		break;
-	case RKMODULE_AWB_CFG:
-		cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
-		if (!cfg) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		if (copy_from_user(cfg, up, sizeof(*cfg))) {
-			kfree(cfg);
-			return -EFAULT;
-		}
-		ret = sc835hai_ioctl(sd, cmd, cfg);
-		kfree(cfg);
 		break;
 	case RKMODULE_GET_HDR_CFG:
 		hdr = kzalloc(sizeof(*hdr), GFP_KERNEL);
@@ -1147,13 +1125,6 @@ static long sc835hai_compat_ioctl32(struct v4l2_subdev *sd,
 			return -EFAULT;
 		ret = sc835hai_ioctl(sd, cmd, &stream);
 		break;
-	case RKMODULE_GET_SONY_BRL:
-		ret = sc835hai_ioctl(sd, cmd, &brl);
-		if (!ret) {
-			if (copy_to_user(up, &brl, sizeof(u32)))
-				return -EFAULT;
-		}
-		break;
 	case RKMODULE_GET_CHANNEL_INFO:
 		ch_info = kzalloc(sizeof(*ch_info), GFP_KERNEL);
 		if (!ch_info) {
@@ -1168,21 +1139,6 @@ static long sc835hai_compat_ioctl32(struct v4l2_subdev *sd,
 				ret = -EFAULT;
 		}
 		kfree(ch_info);
-		break;
-	case RKMODULE_GET_CSI_DPHY_PARAM:
-		dphy_param = kzalloc(sizeof(*dphy_param), GFP_KERNEL);
-		if (!dphy_param) {
-			ret = -ENOMEM;
-			return ret;
-		}
-
-		ret = sc835hai_ioctl(sd, cmd, dphy_param);
-		if (!ret) {
-			ret = copy_to_user(up, dphy_param, sizeof(*dphy_param));
-			if (ret)
-				ret = -EFAULT;
-		}
-		kfree(dphy_param);
 		break;
 
 	default:
@@ -1214,16 +1170,6 @@ static int __sc835hai_start_stream(struct sc835hai *sc835hai)
 		ret = __v4l2_ctrl_handler_setup(&sc835hai->ctrl_handler);
 		if (ret)
 			return ret;
-		/* In case these controls are set before streaming */
-		if (sc835hai->has_init_exp && sc835hai->cur_mode->hdr_mode != NO_HDR) {
-			ret = sc835hai_ioctl(&sc835hai->subdev, PREISP_CMD_SET_HDRAE_EXP,
-					     &sc835hai->init_hdrae_exp);
-			if (ret) {
-				dev_err(&sc835hai->client->dev,
-					"init exp fail in hdr mode\n");
-				return ret;
-			}
-		}
 	}
 	return sc835hai_write_reg(sc835hai->client, SC835HAI_REG_CTRL_MODE,
 				  SC835HAI_REG_VALUE_08BIT, SC835HAI_MODE_STREAMING);
@@ -1231,11 +1177,17 @@ static int __sc835hai_start_stream(struct sc835hai *sc835hai)
 
 static int __sc835hai_stop_stream(struct sc835hai *sc835hai)
 {
-	sc835hai->has_init_exp = false;
-	if (sc835hai->is_thunderboot) {
-		sc835hai->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc835hai->is_tb_ref_held) {
+		sc835hai->is_tb_ref_held = false;
 		pm_runtime_put(&sc835hai->client->dev);
 	}
+	if (sc835hai->is_thunderboot)
+		sc835hai->is_first_streamoff = true;
 	return sc835hai_write_reg(sc835hai->client, SC835HAI_REG_CTRL_MODE,
 				  SC835HAI_REG_VALUE_08BIT, SC835HAI_MODE_SW_STANDBY);
 }
@@ -1259,11 +1211,45 @@ static int sc835hai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc835hai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc835hai->is_thunderboot = false;
-			__sc835hai_power_on(sc835hai);
+			ret = __sc835hai_power_on(sc835hai);
+			if (ret) {
+				sc835hai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc835hai->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc835hai->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc835hai->is_thunderboot_ng = false;
+				sc835hai->is_thunderboot = true;
+				clk_disable_unprepare(sc835hai->xvclk);
+				if (!IS_ERR(sc835hai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc835hai->pwdn_gpio, 0);
+				if (!IS_ERR(sc835hai->reset_gpio))
+					gpiod_set_value_cansleep(sc835hai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc835hai->pins_sleep))
+					pinctrl_select_state(sc835hai->pinctrl,
+							     sc835hai->pins_sleep);
+				if (sc835hai->is_regulators_enabled) {
+					regulator_bulk_disable(SC835HAI_NUM_SUPPLIES,
+							       sc835hai->supplies);
+					sc835hai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc835hai_start_stream(sc835hai);
@@ -1297,19 +1283,17 @@ static int sc835hai_s_power(struct v4l2_subdev *sd, int on)
 		goto unlock_and_return;
 
 	if (on) {
-		ret = pm_runtime_get_sync(&client->dev);
-		if (ret < 0) {
-			pm_runtime_put_noidle(&client->dev);
+		ret = pm_runtime_resume_and_get(&client->dev);
+		if (ret < 0)
 			goto unlock_and_return;
-		}
 		if (!sc835hai->is_thunderboot) {
-			ret |= sc835hai_write_reg(sc835hai->client,
-						  SC835HAI_SOFTWARE_RESET_REG,
-						  SC835HAI_REG_VALUE_08BIT,
-						  0x01);
+			ret = sc835hai_write_reg(sc835hai->client,
+						 SC835HAI_SOFTWARE_RESET_REG,
+						 SC835HAI_REG_VALUE_08BIT,
+						 0x01);
 			if (ret) {
 				v4l2_err(sd, "could not set init registers\n");
-				pm_runtime_put_noidle(&client->dev);
+				pm_runtime_put(&client->dev);
 				goto unlock_and_return;
 			}
 			udelay(100);
@@ -1345,7 +1329,7 @@ static int __sc835hai_power_on(struct sc835hai *sc835hai)
 	ret = clk_prepare_enable(sc835hai->xvclk);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable xvclk\n");
-		goto err_clk;
+		return ret;
 	}
 
 	cam_sw_regulator_bulk_init(sc835hai->cam_sw_info,
@@ -1368,6 +1352,7 @@ static int __sc835hai_power_on(struct sc835hai *sc835hai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc835hai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc835hai->reset_gpio))
 		gpiod_set_value_cansleep(sc835hai->reset_gpio, 1);
@@ -1377,9 +1362,6 @@ static int __sc835hai_power_on(struct sc835hai *sc835hai)
 	if (!IS_ERR(sc835hai->pwdn_gpio))
 		gpiod_set_value_cansleep(sc835hai->pwdn_gpio, 1);
 	return 0;
-err_clk:
-	if (!IS_ERR(sc835hai->reset_gpio))
-		gpiod_direction_output(sc835hai->reset_gpio, 0);
 disable_clk:
 	clk_disable_unprepare(sc835hai->xvclk);
 
@@ -1392,6 +1374,11 @@ static void __sc835hai_power_off(struct sc835hai *sc835hai)
 	struct device *dev = &sc835hai->client->dev;
 
 	clk_disable_unprepare(sc835hai->xvclk);
+	if (sc835hai->is_thunderboot_ng) {
+		sc835hai->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc835hai->xvclk);
+	}
 	if (sc835hai->is_thunderboot) {
 		if (sc835hai->is_first_streamoff) {
 			sc835hai->is_thunderboot = false;
@@ -1411,13 +1398,15 @@ static void __sc835hai_power_off(struct sc835hai *sc835hai)
 	}
 	if (!IS_ERR(sc835hai->pwdn_gpio))
 		gpiod_direction_output(sc835hai->pwdn_gpio, 0);
-	regulator_bulk_disable(SC835HAI_NUM_SUPPLIES, sc835hai->supplies);
+	if (sc835hai->is_regulators_enabled) {
+		regulator_bulk_disable(SC835HAI_NUM_SUPPLIES, sc835hai->supplies);
+		sc835hai->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
 static int sc835hai_resume(struct device *dev)
 {
-	int ret;
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct sc835hai *sc835hai = to_sc835hai(sd);
@@ -1427,17 +1416,9 @@ static int sc835hai_resume(struct device *dev)
 	usleep_range(4000, 5000);
 	cam_sw_write_array(sc835hai->cam_sw_info);
 
-	if (__v4l2_ctrl_handler_setup(&sc835hai->ctrl_handler))
-		dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
+	if (v4l2_ctrl_handler_setup(&sc835hai->ctrl_handler))
+		dev_err(dev, "__v4l2_ctrl_handler_setup fail!\n");
 
-	if (sc835hai->has_init_exp && sc835hai->cur_mode != NO_HDR) {	// hdr mode
-		ret = sc835hai_ioctl(&sc835hai->subdev, PREISP_CMD_SET_HDRAE_EXP,
-				     &sc835hai->cam_sw_info->hdr_ae);
-		if (ret) {
-			dev_err(&sc835hai->client->dev, "set exp fail in hdr mode\n");
-			return ret;
-		}
-	}
 	return 0;
 }
 
@@ -1518,12 +1499,6 @@ static int sc835hai_enum_frame_interval(struct v4l2_subdev *sd,
 	return 0;
 }
 
-#define CROP_START(SRC, DST) (((SRC) - (DST)) / 2 / 4 * 4)
-#define DST_WIDTH_3840 3840
-#define DST_HEIGHT_2160 2160
-#define DST_WIDTH_1920 1920
-#define DST_HEIGHT_1080 1080
-
 static int sc835hai_get_selection(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_pad_config *cfg,
 				  struct v4l2_subdev_selection *sel)
@@ -1531,26 +1506,13 @@ static int sc835hai_get_selection(struct v4l2_subdev *sd,
 	struct sc835hai *sc835hai = to_sc835hai(sd);
 
 	if (sel->target == V4L2_SEL_TGT_CROP_BOUNDS) {
-		if (sc835hai->cur_mode->width == 3856) {
-			sel->r.left = CROP_START(sc835hai->cur_mode->width, DST_WIDTH_3840);
-			sel->r.width = DST_WIDTH_3840;
-			sel->r.top = CROP_START(sc835hai->cur_mode->height, DST_HEIGHT_2160);
-			sel->r.height = DST_HEIGHT_2160;
-		} else if (sc835hai->cur_mode->width == 1944) {
-			sel->r.left = CROP_START(sc835hai->cur_mode->width, DST_WIDTH_1920);
-			sel->r.width = DST_WIDTH_1920;
-			sel->r.top = CROP_START(sc835hai->cur_mode->height, DST_HEIGHT_1080);
-			sel->r.height = DST_HEIGHT_1080;
-		} else {
-			sel->r.left = CROP_START(sc835hai->cur_mode->width,
-						 sc835hai->cur_mode->width);
-			sel->r.width = sc835hai->cur_mode->width;
-			sel->r.top = CROP_START(sc835hai->cur_mode->height,
-						sc835hai->cur_mode->height);
-			sel->r.height = sc835hai->cur_mode->height;
-		}
+		sel->r.left = 0;
+		sel->r.top = 0;
+		sel->r.width = sc835hai->cur_mode->width;
+		sel->r.height = sc835hai->cur_mode->height;
 		return 0;
 	}
+
 	return -EINVAL;
 }
 
@@ -1600,8 +1562,8 @@ static void sc835hai_modify_fps_info(struct sc835hai *sc835hai)
 {
 	const struct sc835hai_mode *mode = sc835hai->cur_mode;
 
-	sc835hai->cur_fps.denominator = mode->max_fps.denominator * sc835hai->cur_vts /
-					mode->vts_def;
+	sc835hai->cur_fps.denominator = mode->max_fps.denominator * mode->vts_def /
+					sc835hai->cur_vts;
 }
 
 static int sc835hai_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -1625,7 +1587,8 @@ static int sc835hai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	ret = pm_runtime_get_if_in_use(&client->dev);
+	if (ret <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1651,7 +1614,7 @@ static int sc835hai_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_ANALOGUE_GAIN:
 		if (sc835hai->cur_mode->hdr_mode != NO_HDR)
 			goto out_ctrl;
-		ret = sc835hai_set_gain_reg(sc835hai, ctrl->val, SC835HAI_LGAIN);
+		ret = sc835hai_set_gain_reg(sc835hai, ctrl->val);
 		break;
 	case V4L2_CID_VBLANK:
 		ret = sc835hai_write_reg(sc835hai->client, SC835HAI_REG_VTS,
@@ -1724,10 +1687,10 @@ static int sc835hai_initialize_controls(struct sc835hai *sc835hai)
 
 	sc835hai->link_freq = v4l2_ctrl_new_int_menu(handler, NULL,
 			      V4L2_CID_LINK_FREQ, 0, 0, link_freq_items);
-	v4l2_ctrl_s_ctrl(sc835hai->link_freq, mode->mipi_freq_idx);
 
 	/* pixel rate = link frequency * 2 * lanes / BITS_PER_SAMPLE */
-	pixel_rate = (u32)link_freq_items[mode->mipi_freq_idx] / mode->bpp * 2 * SC835HAI_4LANES;
+	pixel_rate = div_u64((u64)link_freq_items[mode->mipi_freq_idx] * 2 *
+			     SC835HAI_4LANES, mode->bpp);
 	sc835hai->pixel_rate = v4l2_ctrl_new_std(handler, NULL,
 			       V4L2_CID_PIXEL_RATE, 0, SC835HAI_MAX_PIXEL_RATE,
 			       1, pixel_rate);
@@ -1770,8 +1733,8 @@ static int sc835hai_initialize_controls(struct sc835hai *sc835hai)
 		goto err_free_handler;
 	}
 
+	v4l2_ctrl_s_ctrl(sc835hai->link_freq, mode->mipi_freq_idx);
 	sc835hai->subdev.ctrl_handler = handler;
-	sc835hai->has_init_exp = false;
 	sc835hai->cur_fps = mode->max_fps;
 	sc835hai->cur_vts = mode->vts_def;
 
@@ -1796,9 +1759,9 @@ static int sc835hai_check_sensor_id(struct sc835hai *sc835hai,
 	}
 	ret = sc835hai_read_reg(client, SC835HAI_REG_CHIP_ID,
 				SC835HAI_REG_VALUE_16BIT, &id);
-	if (id != CHIP_ID) {
+	if (ret || id != CHIP_ID) {
 		dev_err(dev, "Unexpected sensor id(%06x), ret(%d)\n", id, ret);
-		return -ENODEV;
+		return ret ? ret : -ENODEV;
 	}
 
 	dev_info(dev, "Detected sc835hai id(%06x)\n", CHIP_ID);
@@ -1829,7 +1792,7 @@ static int sc835hai_probe(struct i2c_client *client,
 	int ret;
 	u32 i, hdr_mode = 0;
 
-	dev_info(dev, "driver version: %02x.%02x.%02x",
+	dev_info(dev, "driver version: %02x.%02x.%02x\n",
 		 DRIVER_VERSION >> 16,
 		 (DRIVER_VERSION & 0xff00) >> 8,
 		 DRIVER_VERSION & 0x00ff);
@@ -1865,6 +1828,11 @@ static int sc835hai_probe(struct i2c_client *client,
 			sc835hai->cur_mode = &supported_modes[i];
 			break;
 		}
+	}
+	if (!sc835hai->cur_mode) {
+		dev_warn(dev, "hdr mode %d not supported, fallback to linear\n",
+			 hdr_mode);
+		sc835hai->cur_mode = &supported_modes[0];
 	}
 
 	sc835hai->xvclk = devm_clk_get(dev, "xvclk");
@@ -1935,9 +1903,14 @@ static int sc835hai_probe(struct i2c_client *client,
 #endif
 	if (!sc835hai->cam_sw_info) {
 		sc835hai->cam_sw_info = cam_sw_init();
-		cam_sw_clk_init(sc835hai->cam_sw_info, sc835hai->xvclk, SC835HAI_XVCLK_FREQ_24M);
-		cam_sw_reset_pin_init(sc835hai->cam_sw_info, sc835hai->reset_gpio, 0);
-		cam_sw_pwdn_pin_init(sc835hai->cam_sw_info, sc835hai->pwdn_gpio, 1);
+		if (sc835hai->cam_sw_info) {
+			cam_sw_clk_init(sc835hai->cam_sw_info, sc835hai->xvclk,
+					SC835HAI_XVCLK_FREQ_24M);
+			cam_sw_reset_pin_init(sc835hai->cam_sw_info,
+						 sc835hai->reset_gpio, 0);
+			cam_sw_pwdn_pin_init(sc835hai->cam_sw_info,
+						sc835hai->pwdn_gpio, 1);
+		}
 	}
 
 	memset(facing, 0, sizeof(facing));
@@ -1957,13 +1930,23 @@ static int sc835hai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc835hai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc835hai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_unregister;
+		}
+		sc835hai->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
+err_unregister:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -1974,6 +1957,8 @@ err_free_handler:
 	v4l2_ctrl_handler_free(&sc835hai->ctrl_handler);
 err_destroy_mutex:
 	mutex_destroy(&sc835hai->mutex);
+	if (sc835hai->cam_sw_info)
+		cam_sw_deinit(sc835hai->cam_sw_info);
 
 	return ret;
 }
@@ -1992,6 +1977,13 @@ static int sc835hai_remove(struct i2c_client *client)
 
 	cam_sw_deinit(sc835hai->cam_sw_info);
 
+	if (sc835hai->is_tb_ref_held) {
+		sc835hai->is_tb_ref_held = false;
+		/* Allow __sc835hai_power_off() to run the full teardown. */
+		sc835hai->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
+
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc835hai_power_off(sc835hai);
@@ -2009,9 +2001,10 @@ MODULE_DEVICE_TABLE(of, sc835hai_of_match);
 #endif
 
 static const struct i2c_device_id sc835hai_match_id[] = {
-	{ "smartsens,sc835hai", 0 },
+	{ "sc835hai", 0 },
 	{ },
 };
+MODULE_DEVICE_TABLE(i2c, sc835hai_match_id);
 
 static struct i2c_driver sc835hai_i2c_driver = {
 	.driver = {
