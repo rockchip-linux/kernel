@@ -90,3 +90,17 @@
 &ramdisk_c {
 	reg = <0x0312E000 (10 * 0x00100000)>;
 };
+
+&wireless_wlan {
+	pinctrl-names = "default";
+	pinctrl-0 = <&wifi_wake_host>;
+	WIFI,host_wake_irq = <&gpio0 RK_PA4 GPIO_ACTIVE_HIGH>;
+};
+
+&pinctrl {
+	wireless-wlan {
+		wifi_wake_host: wifi-wake-host {
+			rockchip,pins = <0 RK_PA4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
