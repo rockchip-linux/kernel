@@ -206,7 +206,10 @@ struct sc200ai {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	bool			is_standby;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
 	struct cam_sw_info	*cam_sw_inf;
@@ -1598,8 +1601,11 @@ static long sc200ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc200ai->cur_mode->hdr_mode)
+		mutex_lock(&sc200ai->mutex);
+		if (hdr->hdr_mode == sc200ai->cur_mode->hdr_mode) {
+			mutex_unlock(&sc200ai->mutex);
 			return 0;
+		}
 		w = sc200ai->cur_mode->width;
 		h = sc200ai->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc200ai->cur_mode->max_fps.denominator,
@@ -1637,6 +1643,7 @@ static long sc200ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			sc200ai->cur_fps = sc200ai->cur_mode->max_fps;
 			sc200ai->cur_vts = sc200ai->cur_mode->vts_def;
 		}
+		mutex_unlock(&sc200ai->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
 		sc200ai_set_hdrae(sc200ai, arg);
@@ -1658,8 +1665,8 @@ static long sc200ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 					SC200AI_REG_VALUE_08BIT, SC200AI_MIPI_CTRL_ON);
 
 				#if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
-				if (__v4l2_ctrl_handler_setup(&sc200ai->ctrl_handler))
-					dev_err(&sc200ai->client->dev, "__v4l2_ctrl_handler_setup fail!");
+				if (v4l2_ctrl_handler_setup(&sc200ai->ctrl_handler))
+					dev_err(&sc200ai->client->dev, "v4l2_ctrl_handler_setup fail!");
 				if (sc200ai->cur_mode->hdr_mode != NO_HDR) {
 					if (sc200ai->cam_sw_inf) {
 						ret = sc200ai_ioctl(&sc200ai->subdev,
@@ -1949,10 +1956,18 @@ static int __sc200ai_stop_stream(struct sc200ai *sc200ai)
 	int ret = 0;
 	sc200ai->has_init_exp = false;
 
-	if (sc200ai->is_thunderboot) {
-		sc200ai->is_first_streamoff = true;
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc200ai->is_tb_ref_held) {
+		sc200ai->is_tb_ref_held = false;
 		pm_runtime_put(&sc200ai->client->dev);
-	} else {
+	}
+	if (sc200ai->is_thunderboot)
+		sc200ai->is_first_streamoff = true;
+	else {
 		if (sc200ai->sync_mode == INTERNAL_MASTER_MODE)
 			ret |= sc200ai_write_array(sc200ai->client,
 						   sc200ai_interal_sync_master_stop_regs);
@@ -1984,11 +1999,49 @@ static int sc200ai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc200ai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc200ai->is_thunderboot = false;
-			__sc200ai_power_on(sc200ai);
+			/*
+			 * Only power on manually when the device is not
+			 * runtime suspended, so that the manual power on
+			 * and the runtime resume triggered by get_sync()
+			 * below are mutually exclusive: doing both would
+			 * double count the clock/regulator enables which
+			 * the bool flags cannot compensate.
+			 */
+			if (!pm_runtime_suspended(&client->dev)) {
+				ret = __sc200ai_power_on(sc200ai);
+				if (ret) {
+					sc200ai->is_thunderboot = true;
+					goto unlock_and_return;
+				}
+				/*
+				 * The power on above is done outside of runtime PM
+				 * accounting, note it so that the extra clock enable
+				 * is compensated at power off. Regulator enable is
+				 * paired by the normal power-off path.
+				 */
+				sc200ai->is_thunderboot_ng = true;
+			}
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc200ai->is_thunderboot_ng) {
+				sc200ai->is_thunderboot_ng = false;
+				sc200ai->is_thunderboot = true;
+				clk_disable_unprepare(sc200ai->xvclk);
+				if (!IS_ERR(sc200ai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc200ai->pwdn_gpio, 0);
+				if (!IS_ERR(sc200ai->reset_gpio))
+					gpiod_set_value_cansleep(sc200ai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc200ai->pins_sleep))
+					pinctrl_select_state(sc200ai->pinctrl,
+							     sc200ai->pins_sleep);
+				if (sc200ai->is_regulators_enabled) {
+					regulator_bulk_disable(SC200AI_NUM_SUPPLIES,
+							       sc200ai->supplies);
+					sc200ai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 
@@ -2074,6 +2127,11 @@ static int __sc200ai_power_on(struct sc200ai *sc200ai)
 		dev_warn(dev, "Failed to set xvclk rate (24MHz)\n");
 	if (clk_get_rate(sc200ai->xvclk) != SC200AI_XVCLK_FREQ)
 		dev_warn(dev, "xvclk mismatched, modes are based on 24MHz\n");
+	/*
+	 * Prepare/enable xvclk before the thunderboot early-return below:
+	 * probe keeps the clock on, and the NG manual power-on relies on
+	 * power-off compensating this extra clock enable.
+	 */
 	ret = clk_prepare_enable(sc200ai->xvclk);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable xvclk\n");
@@ -2093,6 +2151,7 @@ static int __sc200ai_power_on(struct sc200ai *sc200ai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc200ai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc200ai->reset_gpio))
 		gpiod_set_value_cansleep(sc200ai->reset_gpio, 1);
@@ -2124,6 +2183,11 @@ static void __sc200ai_power_off(struct sc200ai *sc200ai)
 	struct device *dev = &sc200ai->client->dev;
 
 	clk_disable_unprepare(sc200ai->xvclk);
+	if (sc200ai->is_thunderboot_ng) {
+		sc200ai->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc200ai->xvclk);
+	}
 	if (sc200ai->is_thunderboot) {
 		if (sc200ai->is_first_streamoff) {
 			sc200ai->is_thunderboot = false;
@@ -2143,7 +2207,10 @@ static void __sc200ai_power_off(struct sc200ai *sc200ai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC200AI_NUM_SUPPLIES, sc200ai->supplies);
+	if (sc200ai->is_regulators_enabled) {
+		regulator_bulk_disable(SC200AI_NUM_SUPPLIES, sc200ai->supplies);
+		sc200ai->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
@@ -2163,17 +2230,20 @@ static int __maybe_unused sc200ai_resume(struct device *dev)
 		usleep_range(4000, 5000);
 		cam_sw_write_array(sc200ai->cam_sw_inf);
 
-		if (__v4l2_ctrl_handler_setup(&sc200ai->ctrl_handler))
-			dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
+		if (v4l2_ctrl_handler_setup(&sc200ai->ctrl_handler))
+			dev_err(dev, "v4l2_ctrl_handler_setup fail!");
 
-		if (sc200ai->has_init_exp && sc200ai->cur_mode != NO_HDR) {	// hdr mode
+		mutex_lock(&sc200ai->mutex);
+		if (sc200ai->has_init_exp && sc200ai->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
 			ret = sc200ai_ioctl(&sc200ai->subdev, PREISP_CMD_SET_HDRAE_EXP,
 					&sc200ai->cam_sw_inf->hdr_ae);
 			if (ret) {
+				mutex_unlock(&sc200ai->mutex);
 				dev_err(&sc200ai->client->dev, "set exp fail in hdr mode\n");
 				return ret;
 			}
 		}
+		mutex_unlock(&sc200ai->mutex);
 	}
 	return 0;
 }
@@ -2316,6 +2386,7 @@ static int sc200ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct i2c_client *client = sc200ai->client;
 	s64 max;
 	int ret = 0;
+	int pm_ret;
 	u32 val = 0;
 	s32 temp = 0;
 
@@ -2336,7 +2407,8 @@ static int sc200ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	pm_ret = pm_runtime_get_if_in_use(&client->dev);
+	if (pm_ret <= 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -2404,7 +2476,8 @@ static int sc200ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	pm_runtime_put(&client->dev);
+	if (pm_ret > 0)
+		pm_runtime_put(&client->dev);
 
 	return ret;
 }
@@ -2736,10 +2809,17 @@ static int sc200ai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc200ai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc200ai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_warn(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+		} else {
+			sc200ai->is_tb_ref_held = true;
+		}
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
@@ -2770,6 +2850,11 @@ static int sc200ai_remove(struct i2c_client *client)
 	mutex_destroy(&sc200ai->mutex);
 
 	cam_sw_deinit(sc200ai->cam_sw_inf);
+
+	if (sc200ai->is_tb_ref_held) {
+		sc200ai->is_tb_ref_held = false;
+		pm_runtime_put(&client->dev);
+	}
 
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
