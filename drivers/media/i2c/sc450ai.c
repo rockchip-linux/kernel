@@ -209,7 +209,10 @@ struct sc450ai {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	bool			is_standby;
 	bool			enable_light_ctl;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
@@ -2740,8 +2743,8 @@ static long sc450ai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 							 val);
 
 				#if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
-				if (__v4l2_ctrl_handler_setup(&sc450ai->ctrl_handler))
-					dev_err(&sc450ai->client->dev, "__v4l2_ctrl_handler_setup fail!");
+				if (v4l2_ctrl_handler_setup(&sc450ai->ctrl_handler))
+					dev_err(&sc450ai->client->dev, "v4l2_ctrl_handler_setup fail!\n");
 				if (sc450ai->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
 					if (sc450ai->cam_sw_inf) {
 						ret = sc450ai_ioctl(&sc450ai->subdev,
@@ -2981,6 +2984,15 @@ static int __sc450ai_start_stream(struct sc450ai *sc450ai)
 
 static int __sc450ai_stop_stream(struct sc450ai *sc450ai)
 {
+	/*
+	 * Drop the runtime PM reference grabbed at probe() time for
+	 * thunderboot, it must be released exactly once at the first
+	 * stream off, no matter whether thunderboot worked or not.
+	 */
+	if (sc450ai->is_tb_ref_held) {
+		sc450ai->is_tb_ref_held = false;
+		pm_runtime_put(&sc450ai->client->dev);
+	}
 	sc450ai->has_init_exp = false;
 	if (sc450ai->is_thunderboot)
 		sc450ai->is_first_streamoff = true;
@@ -3003,11 +3015,45 @@ static int sc450ai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc450ai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc450ai->is_thunderboot = false;
-			__sc450ai_power_on(sc450ai);
+			ret = __sc450ai_power_on(sc450ai);
+			if (ret) {
+				sc450ai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * The power on above is done outside of runtime PM
+			 * accounting, note it so that the extra clock enable
+			 * is compensated at power off. Regulator enable is
+			 * paired by the normal power-off path.
+			 */
+			sc450ai->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc450ai->is_thunderboot_ng) {
+				/*
+				 * Only undo the NG manual power_on. Probe still
+				 * holds one xvclk enable via runtime PM; do not
+				 * run the full power_off path (that would drop
+				 * the PM-owned clock as well).
+				 */
+				sc450ai->is_thunderboot_ng = false;
+				sc450ai->is_thunderboot = true;
+				clk_disable_unprepare(sc450ai->xvclk);
+				if (!IS_ERR(sc450ai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc450ai->pwdn_gpio, 0);
+				if (!IS_ERR(sc450ai->reset_gpio))
+					gpiod_set_value_cansleep(sc450ai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc450ai->pins_sleep))
+					pinctrl_select_state(sc450ai->pinctrl,
+							     sc450ai->pins_sleep);
+				if (sc450ai->is_regulators_enabled) {
+					regulator_bulk_disable(SC450AI_NUM_SUPPLIES,
+							       sc450ai->supplies);
+					sc450ai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc450ai_start_stream(sc450ai);
@@ -3111,6 +3157,7 @@ static int __sc450ai_power_on(struct sc450ai *sc450ai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc450ai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc450ai->reset_gpio))
 		gpiod_set_value_cansleep(sc450ai->reset_gpio, 1);
@@ -3151,10 +3198,18 @@ static void __sc450ai_power_off(struct sc450ai *sc450ai)
 			return;
 		}
 	}
+	if (sc450ai->is_thunderboot_ng) {
+		/*
+		 * The NG manual power on enabled the clock outside of
+		 * runtime PM accounting, compensate for the extra
+		 * enable here, once.
+		 */
+		sc450ai->is_thunderboot_ng = false;
+		clk_disable_unprepare(sc450ai->xvclk);
+	}
 
 	if (!IS_ERR(sc450ai->pwdn_gpio))
 		gpiod_set_value_cansleep(sc450ai->pwdn_gpio, 0);
-	clk_disable_unprepare(sc450ai->xvclk);
 	if (!IS_ERR(sc450ai->reset_gpio))
 		gpiod_set_value_cansleep(sc450ai->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc450ai->pins_sleep)) {
@@ -3163,7 +3218,10 @@ static void __sc450ai_power_off(struct sc450ai *sc450ai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC450AI_NUM_SUPPLIES, sc450ai->supplies);
+	if (sc450ai->is_regulators_enabled) {
+		regulator_bulk_disable(SC450AI_NUM_SUPPLIES, sc450ai->supplies);
+		sc450ai->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
@@ -3183,12 +3241,21 @@ static int __maybe_unused sc450ai_resume(struct device *dev)
 		usleep_range(4000, 5000);
 		cam_sw_write_array(sc450ai->cam_sw_inf);
 
-		if (__v4l2_ctrl_handler_setup(&sc450ai->ctrl_handler))
-			dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
+		if (v4l2_ctrl_handler_setup(&sc450ai->ctrl_handler))
+			dev_err(dev, "v4l2_ctrl_handler_setup fail!\n");
 
-		if (sc450ai->has_init_exp && sc450ai->cur_mode != NO_HDR) {	// hdr mode
+		if (sc450ai->has_init_exp && sc450ai->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
+			/*
+			 * Serialize against concurrent cur_mode/hdrae updates.
+			 * sc450ai_ioctl() itself takes no lock, so this does
+			 * not recurse; do not wrap v4l2_ctrl_handler_setup()
+			 * above, it takes handler->lock which is the same
+			 * mutex.
+			 */
+			mutex_lock(&sc450ai->mutex);
 			ret = sc450ai_ioctl(&sc450ai->subdev, PREISP_CMD_SET_HDRAE_EXP,
 					&sc450ai->cam_sw_inf->hdr_ae);
+			mutex_unlock(&sc450ai->mutex);
 			if (ret) {
 				dev_err(&sc450ai->client->dev, "set exp fail in hdr mode\n");
 				return ret;
@@ -3338,6 +3405,7 @@ static int sc450ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct i2c_client *client = sc450ai->client;
 	s64 max;
 	int ret = 0;
+	int pm_ret;
 	u32 val = 0;
 
 	/* Propagate change of current control to all related controls */
@@ -3357,7 +3425,8 @@ static int sc450ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	pm_ret = pm_runtime_get_if_in_use(&client->dev);
+	if (pm_ret == 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -3424,7 +3493,8 @@ static int sc450ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	pm_runtime_put(&client->dev);
+	if (pm_ret > 0)
+		pm_runtime_put(&client->dev);
 
 	return ret;
 }
@@ -3733,10 +3803,17 @@ static int sc450ai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc450ai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc450ai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_warn(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+		} else {
+			sc450ai->is_tb_ref_held = true;
+		}
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
@@ -3767,6 +3844,14 @@ static int sc450ai_remove(struct i2c_client *client)
 	mutex_destroy(&sc450ai->mutex);
 
 	cam_sw_deinit(sc450ai->cam_sw_inf);
+
+	if (sc450ai->is_tb_ref_held) {
+		sc450ai->is_tb_ref_held = false;
+		/* Only clear TB flag after NG re-power; keep TB early return otherwise. */
+		if (sc450ai->is_thunderboot_ng)
+			sc450ai->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
 
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
