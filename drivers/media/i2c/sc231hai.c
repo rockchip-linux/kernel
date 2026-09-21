@@ -186,7 +186,10 @@ struct sc231hai {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	u32			standby_hw;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
 	struct cam_sw_info	*cam_sw_info;
@@ -654,8 +657,8 @@ static int sc231hai_set_gain_reg(struct sc231hai *sc231hai, u32 total_gain, int 
 	total_gain = total_gain * 32;
 	if (total_gain < SC231HAI_GAIN_MIN * 32)
 		total_gain = SC231HAI_GAIN_MIN * 32;
-	else if (total_gain > SC231HAI_GAIN_MAX * 32)
-		total_gain = SC231HAI_GAIN_MAX * 32;
+	else if (total_gain > 1894633)
+		total_gain = 1894633;	/* max gain covered by the reg encoding */
 
 	if (total_gain < 2 * 1024) {		/* Start again  1.0x ~ 2.0x */
 		Dcg_gainx100 = 100;
@@ -830,8 +833,6 @@ static int sc231hai_set_hdrae(struct sc231hai *sc231hai,
 
 	ret |= sc231hai_set_gain_reg(sc231hai, l_a_gain, SC231HAI_LGAIN);
 	ret |= sc231hai_set_gain_reg(sc231hai, s_a_gain, SC231HAI_SGAIN);
-	return ret;
-
 	return ret;
 }
 
@@ -1103,10 +1104,12 @@ static int sc231hai_get_channel_info(struct sc231hai *sc231hai,
 {
 	if (ch_info->index < PAD0 || ch_info->index >= PAD_MAX)
 		return -EINVAL;
+	mutex_lock(&sc231hai->mutex);
 	ch_info->vc = sc231hai->cur_mode->vc[ch_info->index];
 	ch_info->width = sc231hai->cur_mode->width;
 	ch_info->height = sc231hai->cur_mode->height;
 	ch_info->bus_fmt = sc231hai->cur_mode->bus_fmt;
+	mutex_unlock(&sc231hai->mutex);
 	return 0;
 }
 
@@ -1134,8 +1137,11 @@ static long sc231hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc231hai->cur_mode->hdr_mode)
+		mutex_lock(&sc231hai->mutex);
+		if (hdr->hdr_mode == sc231hai->cur_mode->hdr_mode) {
+			mutex_unlock(&sc231hai->mutex);
 			return 0;
+		}
 		w = sc231hai->cur_mode->width;
 		h = sc231hai->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc231hai->cur_mode->max_fps.denominator,
@@ -1166,6 +1172,7 @@ static long sc231hai_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			sc231hai_set_rates(sc231hai);
 			sc231hai->cur_fps = sc231hai->cur_mode->max_fps;
 		}
+		mutex_unlock(&sc231hai->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
 		sc231hai_set_hdrae(sc231hai, arg);
@@ -1392,10 +1399,12 @@ static int __sc231hai_start_stream(struct sc231hai *sc231hai)
 static int __sc231hai_stop_stream(struct sc231hai *sc231hai)
 {
 	sc231hai->has_init_exp = false;
-	if (sc231hai->is_thunderboot) {
-		sc231hai->is_first_streamoff = true;
+	if (sc231hai->is_tb_ref_held) {
+		sc231hai->is_tb_ref_held = false;
 		pm_runtime_put(&sc231hai->client->dev);
 	}
+	if (sc231hai->is_thunderboot)
+		sc231hai->is_first_streamoff = true;
 	return sc231hai_write_reg(sc231hai->client, SC231HAI_REG_CTRL_MODE,
 				 SC231HAI_REG_VALUE_08BIT, SC231HAI_MODE_SW_STANDBY);
 }
@@ -1415,11 +1424,37 @@ static int sc231hai_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc231hai->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc231hai->is_thunderboot = false;
-			__sc231hai_power_on(sc231hai);
+			ret = __sc231hai_power_on(sc231hai);
+			if (ret) {
+				sc231hai->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			/*
+			 * Manual NG power-on is outside runtime PM accounting;
+			 * compensate the extra xvclk enable at power-off.
+			 */
+			sc231hai->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc231hai->is_thunderboot_ng) {
+				sc231hai->is_thunderboot_ng = false;
+				sc231hai->is_thunderboot = true;
+				clk_disable_unprepare(sc231hai->xvclk);
+				if (!IS_ERR(sc231hai->pwdn_gpio))
+					gpiod_set_value_cansleep(sc231hai->pwdn_gpio, 0);
+				if (!IS_ERR(sc231hai->reset_gpio))
+					gpiod_set_value_cansleep(sc231hai->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc231hai->pins_sleep))
+					pinctrl_select_state(sc231hai->pinctrl,
+							     sc231hai->pins_sleep);
+				if (sc231hai->is_regulators_enabled) {
+					regulator_bulk_disable(SC231HAI_NUM_SUPPLIES,
+							       sc231hai->supplies);
+					sc231hai->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 
@@ -1524,6 +1559,7 @@ static int __sc231hai_power_on(struct sc231hai *sc231hai)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc231hai->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc231hai->reset_gpio))
 		gpiod_set_value_cansleep(sc231hai->reset_gpio, 1);
@@ -1555,6 +1591,10 @@ static void __sc231hai_power_off(struct sc231hai *sc231hai)
 	struct device *dev = &sc231hai->client->dev;
 
 	clk_disable_unprepare(sc231hai->xvclk);
+	if (sc231hai->is_thunderboot_ng) {
+		sc231hai->is_thunderboot_ng = false;
+		clk_disable_unprepare(sc231hai->xvclk);
+	}
 	if (sc231hai->is_thunderboot) {
 		if (sc231hai->is_first_streamoff) {
 			sc231hai->is_thunderboot = false;
@@ -1573,7 +1613,10 @@ static void __sc231hai_power_off(struct sc231hai *sc231hai)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC231HAI_NUM_SUPPLIES, sc231hai->supplies);
+	if (sc231hai->is_regulators_enabled) {
+		regulator_bulk_disable(SC231HAI_NUM_SUPPLIES, sc231hai->supplies);
+		sc231hai->is_regulators_enabled = false;
+	}
 }
 
 #if IS_REACHABLE(CONFIG_VIDEO_CAM_SLEEP_WAKEUP)
@@ -1593,17 +1636,20 @@ static int sc231hai_resume(struct device *dev)
 	usleep_range(4000, 5000);
 	cam_sw_write_array(sc231hai->cam_sw_info);
 
-	if (__v4l2_ctrl_handler_setup(&sc231hai->ctrl_handler))
+	if (v4l2_ctrl_handler_setup(&sc231hai->ctrl_handler))
 		dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
 
-	if (sc231hai->has_init_exp && sc231hai->cur_mode != NO_HDR) {	// hdr mode
+	mutex_lock(&sc231hai->mutex);
+	if (sc231hai->has_init_exp && sc231hai->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
 		ret = sc231hai_ioctl(&sc231hai->subdev, PREISP_CMD_SET_HDRAE_EXP,
 				     &sc231hai->cam_sw_info->hdr_ae);
 		if (ret) {
+			mutex_unlock(&sc231hai->mutex);
 			dev_err(&sc231hai->client->dev, "set exp fail in hdr mode\n");
 			return ret;
 		}
 	}
+	mutex_unlock(&sc231hai->mutex);
 	return 0;
 }
 
@@ -1618,10 +1664,12 @@ static int sc231hai_suspend(struct device *dev)
 		return 0;
 	}
 
+	mutex_lock(&sc231hai->mutex);
 	cam_sw_write_array_cb_init(sc231hai->cam_sw_info, client,
 				   (void *)sc231hai->cur_mode->reg_list,
 				   (sensor_write_array)sc231hai_write_array);
 	cam_sw_prepare_sleep(sc231hai->cam_sw_info);
+	mutex_unlock(&sc231hai->mutex);
 
 	return 0;
 }
@@ -1743,6 +1791,7 @@ static int sc231hai_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct i2c_client *client = sc231hai->client;
 	s64 max;
 	int ret = 0;
+	int pm_ret;
 	u32 val = 0;
 	s32 temp = 0;
 
@@ -1758,7 +1807,8 @@ static int sc231hai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	if (!pm_runtime_get_if_in_use(&client->dev))
+	pm_ret = pm_runtime_get_if_in_use(&client->dev);
+	if (pm_ret == 0)
 		return 0;
 
 	switch (ctrl->id) {
@@ -1824,7 +1874,8 @@ static int sc231hai_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	}
 
-	pm_runtime_put(&client->dev);
+	if (pm_ret > 0)
+		pm_runtime_put(&client->dev);
 
 	return ret;
 }
@@ -2111,10 +2162,17 @@ static int sc231hai_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc231hai->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc231hai->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_warn(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+		} else {
+			sc231hai->is_tb_ref_held = true;
+		}
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	return 0;
 
@@ -2146,6 +2204,15 @@ static int sc231hai_remove(struct i2c_client *client)
 
 	cam_sw_deinit(sc231hai->cam_sw_info);
 
+	if (sc231hai->is_tb_ref_held) {
+		sc231hai->is_tb_ref_held = false;
+		/*
+		 * Allow __sc231hai_power_off() to run the full teardown even
+		 * for a thunderboot probe that never started streaming.
+		 */
+		sc231hai->is_thunderboot = false;
+		pm_runtime_put_sync(&client->dev);
+	}
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc231hai_power_off(sc231hai);
