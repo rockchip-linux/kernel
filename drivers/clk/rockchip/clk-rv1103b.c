@@ -11,12 +11,14 @@
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/regmap.h>
+#include <linux/rockchip/cpu.h>
 #include <linux/syscore_ops.h>
 #include <dt-bindings/clock/rockchip,rv1103b-cru.h>
 #include "clk.h"
 
 #define RV1103B_GRF_SOC_STATUS0		0x10
 #define RV1103B_GRF_SYS_PERI_CON2	0x50008
+#define RV1103B_GRF_SYS_EFUSE_CON	0x50400
 
 #define RV1103B_FRAC_MAX_PRATE		1200000000
 
@@ -114,6 +116,13 @@ PNAME(clk_32k_p)			= { "xin_rc_div", "clk_32k_rtc", "clk_32k_io" };
 PNAME(dbclk_pmu_gpio0_p)		= { "xin24m", "clk_32k" };
 PNAME(sclk_sfc_2x_pmu1_p)		= { "clk_gpll_div12", "clk_rc_osc_io" };
 PNAME(mux_armclk_p)			= { "armclk_gpll", "clk_core_pvtpll" };
+PNAME(clk_mac_ptp_ref_src_p)		= { "clk_gpll_div12", "xin24m" };
+PNAME(clk_mac_ptp_ref_p)		= { "clk_mac_ptp_ref_src", "clk_mac_ptp_ref_from_io" };
+PNAME(clk_pwm0_p)			= { "clk_pwm0_src", "xin24m", "clk_rc_osc_io" };
+PNAME(clk_i2c0_p)			= { "clk_i2c_pmu", "xin24m", "clk_rc_osc_io" };
+PNAME(sclk_uart0_p)			= { "sclk_uart0_src", "xin24m", "clk_rc_osc_io" };
+PNAME(clk_in_50m_macphy_p)		= { "clk_gpll_div24", "xin24m" };
+PNAME(clk_macphy_p)			= { "xin24m", "clk_in_50m_macphy" };
 
 static struct rockchip_pll_clock rv1103b_pll_clks[] __initdata = {
 	[dpll] = PLL(pll_rk3328, PLL_DPLL, "dpll", mux_pll_p,
@@ -199,8 +208,6 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_CLKSEL_CON(12), CLK_FRAC_DIVIDER_NO_LIMIT,
 			RV1103B_CLKGATE_CON(1), 8, GFLAGS,
 			&rv1103b_clk_uart2_fracmux),
-	GATE(SCLK_UART0, "sclk_uart0", "sclk_uart0_src", 0,
-			RV1103B_CLKGATE_CON(3), 3, GFLAGS),
 	GATE(SCLK_UART1, "sclk_uart1", "sclk_uart1_src", 0,
 			RV1103B_CLKGATE_CON(3), 4, GFLAGS),
 	GATE(SCLK_UART2, "sclk_uart2", "sclk_uart2_src", 0,
@@ -393,16 +400,12 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_PMUCLKGATE_CON(0), 5, GFLAGS),
 	GATE(PCLK_PWM0, "pclk_pwm0", "lsclk_pmu_root", 0,
 			RV1103B_PMUCLKGATE_CON(2), 0, GFLAGS),
-	GATE(CLK_PWM0, "clk_pwm0", "clk_pwm0_src", 0,
-			RV1103B_PMUCLKGATE_CON(2), 1, GFLAGS),
 	GATE(CLK_OSC_PWM0, "clk_osc_pwm0", "xin24m", 0,
 			RV1103B_PMUCLKGATE_CON(2), 2, GFLAGS),
 	GATE(CLK_RC_PWM0, "clk_rc_pwm0", "clk_32k", 0,
 			RV1103B_PMUCLKGATE_CON(2), 3, GFLAGS),
 	GATE(PCLK_I2C0, "pclk_i2c0", "lsclk_pmu_root", 0,
 			RV1103B_PMUCLKGATE_CON(0), 12, GFLAGS),
-	GATE(CLK_I2C0, "clk_i2c0", "clk_i2c_pmu", 0,
-			RV1103B_PMUCLKGATE_CON(0), 13, GFLAGS),
 	GATE(PCLK_UART0, "pclk_uart0", "lsclk_pmu_root", 0,
 			RV1103B_PMUCLKGATE_CON(0), 14, GFLAGS),
 	GATE(CLK_REFOUT, "clk_refout", "xin24m", 0,
@@ -537,26 +540,6 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_PERICLKGATE_CON(7), 1, GFLAGS),
 	GATE(HCLK_CRYPTO, "hclk_crypto", "lsclk_peri_src", CLK_IS_CRITICAL,
 			RV1103B_PERICLKGATE_CON(8), 3, GFLAGS),
-	GATE(PCLK_OTPC_NS, "pclk_otpc_ns", "pclk_peri_root", 0,
-			RV1103B_PERICLKGATE_CON(8), 6, GFLAGS),
-	GATE(CLK_OTPC_ROOT_NS, "clk_otpc_root_ns", "xin24m", 0,
-			RV1103B_PERICLKGATE_CON(8), 7, GFLAGS),
-	GATE(CLK_SBPI_OTPC_NS, "clk_sbpi_otpc_ns", "clk_otpc_root_ns", 0,
-			RV1103B_PERICLKGATE_CON(8), 8, GFLAGS),
-	COMPOSITE_NOMUX(CLK_USER_OTPC_NS, "clk_user_otpc_ns", "clk_otpc_root_ns", 0,
-			RV1103B_PERICLKSEL_CON(1), 4, 3, DFLAGS,
-			RV1103B_PERICLKGATE_CON(8), 9, GFLAGS),
-	GATE(PCLK_OTPC_S, "pclk_otpc_s", "pclk_peri_root", 0,
-			RV1103B_PERICLKGATE_CON(8), 10, GFLAGS),
-	GATE(CLK_OTPC_ROOT_S, "clk_otpc_root_s", "xin24m", 0,
-			RV1103B_PERICLKGATE_CON(8), 11, GFLAGS),
-	GATE(CLK_SBPI_OTPC_S, "clk_sbpi_otpc_s", "clk_otpc_root_s", 0,
-			RV1103B_PERICLKGATE_CON(8), 12, GFLAGS),
-	COMPOSITE_NOMUX(CLK_USER_OTPC_S, "clk_user_otpc_s", "clk_otpc_root_s", 0,
-			RV1103B_PERICLKSEL_CON(1), 8, 3, DFLAGS,
-			RV1103B_PERICLKGATE_CON(8), 13, GFLAGS),
-	GATE(PCLK_OTP_MASK, "pclk_otp_mask", "pclk_peri_root", 0,
-			RV1103B_PERICLKGATE_CON(8), 15, GFLAGS),
 	GATE(HCLK_RGA, "hclk_rga", "lsclk_peri_src", 0,
 			RV1103B_PERICLKGATE_CON(9), 0, GFLAGS),
 	GATE(ACLK_RGA, "aclk_rga", "aclk_peri_src", 0,
@@ -565,8 +548,6 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_PERICLKGATE_CON(9), 3, GFLAGS),
 	GATE(PCLK_MAC, "pclk_mac", "pclk_peri_root", 0,
 			RV1103B_PERICLKGATE_CON(9), 4, GFLAGS),
-	GATE(CLK_MACPHY, "clk_macphy", "xin24m", 0,
-			RV1103B_PERICLKGATE_CON(9), 11, GFLAGS),
 	GATE(ACLK_SPINLOCK, "aclk_spinlock", "lsclk_peri_src", 0,
 			RV1103B_PERICLKGATE_CON(10), 0, GFLAGS),
 	GATE(HCLK_CACHE, "hclk_cache", "hclk_hpmcu", 0,
@@ -618,6 +599,74 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_PERICRU_IP_CON, 14, GFLAGS),
 };
 
+static struct rockchip_clk_branch rv1103b_clk_branches_exp[] __initdata = {
+	GATE(CLK_PWM0, "clk_pwm0", "clk_pwm0_src", 0,
+			RV1103B_PMUCLKGATE_CON(2), 1, GFLAGS),
+	GATE(CLK_I2C0, "clk_i2c0", "clk_i2c_pmu", 0,
+			RV1103B_PMUCLKGATE_CON(0), 13, GFLAGS),
+	GATE(SCLK_UART0, "sclk_uart0", "sclk_uart0_src", 0,
+			RV1103B_CLKGATE_CON(3), 3, GFLAGS),
+
+	GATE(CLK_MACPHY, "clk_macphy", "xin24m", 0,
+			RV1103B_PERICLKGATE_CON(9), 11, GFLAGS),
+
+	GATE(PCLK_OTPC_NS, "pclk_otpc_ns", "pclk_peri_root", 0,
+			RV1103B_PERICLKGATE_CON(8), 6, GFLAGS),
+	GATE(CLK_OTPC_ROOT_NS, "clk_otpc_root_ns", "xin24m", 0,
+			RV1103B_PERICLKGATE_CON(8), 7, GFLAGS),
+	GATE(CLK_SBPI_OTPC_NS, "clk_sbpi_otpc_ns", "clk_otpc_root_ns", 0,
+			RV1103B_PERICLKGATE_CON(8), 8, GFLAGS),
+	COMPOSITE_NOMUX(CLK_USER_OTPC_NS, "clk_user_otpc_ns", "clk_otpc_root_ns", 0,
+			RV1103B_PERICLKSEL_CON(1), 4, 3, DFLAGS,
+			RV1103B_PERICLKGATE_CON(8), 9, GFLAGS),
+	GATE(PCLK_OTPC_S, "pclk_otpc_s", "pclk_peri_root", 0,
+			RV1103B_PERICLKGATE_CON(8), 10, GFLAGS),
+	GATE(CLK_OTPC_ROOT_S, "clk_otpc_root_s", "xin24m", 0,
+			RV1103B_PERICLKGATE_CON(8), 11, GFLAGS),
+	GATE(CLK_SBPI_OTPC_S, "clk_sbpi_otpc_s", "clk_otpc_root_s", 0,
+			RV1103B_PERICLKGATE_CON(8), 12, GFLAGS),
+	COMPOSITE_NOMUX(CLK_USER_OTPC_S, "clk_user_otpc_s", "clk_otpc_root_s", 0,
+			RV1103B_PERICLKSEL_CON(1), 8, 3, DFLAGS,
+			RV1103B_PERICLKGATE_CON(8), 13, GFLAGS),
+	GATE(PCLK_OTP_MASK, "pclk_otp_mask", "pclk_peri_root", 0,
+			RV1103B_PERICLKGATE_CON(8), 15, GFLAGS),
+};
+
+static struct rockchip_clk_branch rv1106bs_clk_branches_exp[] __initdata = {
+	/* pd_top */
+	COMPOSITE_NODIV(CLK_MAC_PTP_REF_SRC, "clk_mac_ptp_ref_src", clk_mac_ptp_ref_src_p, 0,
+			RV1103B_CLKSEL_CON(34), 11, 1, MFLAGS,
+			RV1103B_CLKGATE_CON(3), 13, GFLAGS),
+
+	/* pd_pmu */
+	COMPOSITE_NODIV(CLK_PWM0, "clk_pwm0", clk_pwm0_p, 0,
+			RV1103B_PMUCLKSEL_CON(2), 8, 2, MFLAGS,
+			RV1103B_PMUCLKGATE_CON(2), 1, GFLAGS),
+	COMPOSITE_NODIV(CLK_I2C0, "clk_i2c0", clk_i2c0_p, 0,
+			RV1103B_PMUCLKSEL_CON(2), 10, 2, MFLAGS,
+			RV1103B_PMUCLKGATE_CON(0), 13, GFLAGS),
+	COMPOSITE_NODIV(SCLK_UART0, "sclk_uart0", sclk_uart0_p, 0,
+			RV1103B_PMUCLKSEL_CON(2), 12, 2, MFLAGS,
+			RV1103B_PMUCLKGATE_CON(0), 15, GFLAGS),
+
+	/* pd_peri */
+	MUX(CLK_MAC_PTP_REF, "clk_mac_ptp_ref", clk_mac_ptp_ref_p, CLK_SET_RATE_PARENT,
+			RV1103B_PERICLKSEL_CON(0), 9, 1, MFLAGS),
+
+	/* macphy */
+	GATE(PCLK_MACPHY, "pclk_macphy", "pclk_peri_root", 0,
+			RV1103B_PERICLKGATE_CON(7), 11, GFLAGS),
+	COMPOSITE_NODIV(CLK_IN_50M_MACPHY, "clk_in_50m_macphy", clk_in_50m_macphy_p, 0,
+			RV1103B_PERICLKSEL_CON(1), 12, 1, MFLAGS,
+			RV1103B_PERICLKGATE_CON(7), 13, GFLAGS),
+	GATE(CLK_RMII_MACPHY_IO, "clk_rmii_macphy_io", "clk_gpll_div24", 0,
+			RV1103B_PERICLKGATE_CON(7), 14, GFLAGS),
+	GATE(CLK_RMII_MACPHY_CRU, "clk_rmii_macphy_cru", "clk_gpll_div24", 0,
+			RV1103B_PERICLKGATE_CON(7), 15, GFLAGS),
+	MUX(CLK_MACPHY, "clk_macphy", clk_macphy_p, CLK_SET_RATE_PARENT,
+			RV1103B_PERICLKSEL_CON(1), 14, 1, MFLAGS),
+};
+
 static struct rockchip_clk_branch rv1103b_armclk __initdata =
 	MUX(ARMCLK, "armclk", mux_armclk_p, CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
 			RV1103B_CORECLKSEL_CON(0), 1, 1, MFLAGS);
@@ -631,6 +680,13 @@ static struct rockchip_clk_branch rv1103b_grf_clk_branches[] __initdata = {
 			RV1103B_GRF_SYS_PERI_CON2, 4, GFLAGS),
 	GATE(HCLK_RK_RNG_NS, "hclk_rk_rng_ns", "lsclk_peri_src", 0,
 			RV1103B_GRF_SYS_PERI_CON2, 5, GFLAGS),
+};
+
+static struct rockchip_clk_branch rv1106bs_grf_clk_branches_exp[] __initdata = {
+	GATE(PCLK_EFUSEC_NS, "pclk_efusec_ns", "pclk_peri_root", 0,
+			RV1103B_GRF_SYS_EFUSE_CON, 1, GFLAGS),
+	GATE(CLK_EFUSEC, "clk_efusec", "clk_gpll_div24", 0,
+			RV1103B_GRF_SYS_EFUSE_CON, 0, GFLAGS),
 };
 
 static void __iomem *rv1103b_cru_base;
@@ -686,6 +742,14 @@ static void __init rv1103b_clk_init(struct device_node *np)
 	rockchip_clk_register_branches(ctx, rv1103b_clk_branches,
 				       ARRAY_SIZE(rv1103b_clk_branches));
 
+	rockchip_soc_id_init();
+	if (soc_is_rv1106bs())
+		rockchip_clk_register_branches(ctx, rv1106bs_clk_branches_exp,
+					       ARRAY_SIZE(rv1106bs_clk_branches_exp));
+	else
+		rockchip_clk_register_branches(ctx, rv1103b_clk_branches_exp,
+					       ARRAY_SIZE(rv1103b_clk_branches_exp));
+
 	rockchip_clk_register_armclk_v2(ctx, &rv1103b_armclk,
 					rv1103b_cpuclk_rates,
 					ARRAY_SIZE(rv1103b_cpuclk_rates));
@@ -730,6 +794,11 @@ static void __init rv1103b_grf_clk_init(struct device_node *np)
 
 	rockchip_clk_register_branches(ctx, rv1103b_grf_clk_branches,
 				       ARRAY_SIZE(rv1103b_grf_clk_branches));
+
+	rockchip_soc_id_init();
+	if (soc_is_rv1106bs())
+		rockchip_clk_register_branches(ctx, rv1106bs_grf_clk_branches_exp,
+					       ARRAY_SIZE(rv1106bs_grf_clk_branches_exp));
 
 	rockchip_clk_of_add_provider(np, ctx);
 }
