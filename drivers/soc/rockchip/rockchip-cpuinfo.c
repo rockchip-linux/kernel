@@ -149,6 +149,23 @@ static void rv1106_init(void)
 	rockchip_set_cpu_version_from_os_reg(RV1106_OS_REG1);
 }
 
+#define RV1106B_SYS_GRF		0x20150000
+#define RV1106B_CHIP_VERSION	0x0804
+static void rv1106b_init(void)
+{
+	void __iomem *base;
+
+	rockchip_soc_id = ROCKCHIP_SOC_RV1106B;
+	base = ioremap(RV1106B_SYS_GRF, SZ_4K);
+	if (base) {
+		u32 v = readl_relaxed(base + RV1106B_CHIP_VERSION);
+
+		if (v == 0x2)
+			rockchip_soc_id = ROCKCHIP_SOC_RV1106BS;
+		iounmap(base);
+	}
+}
+
 static void rv1109_init(void)
 {
 	rockchip_soc_id = ROCKCHIP_SOC_RV1109;
@@ -272,6 +289,8 @@ int rockchip_soc_id_init(void)
 		rv1103_init();
 	} else if (cpu_is_rv1106()) {
 		rv1106_init();
+	} else if (cpu_is_rv1106b()) {
+		rv1106b_init();
 	} else if (cpu_is_rv1109()) {
 		rv1109_init();
 	} else if (cpu_is_rv1126()) {
