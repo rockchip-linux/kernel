@@ -11,13 +11,17 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/nvmem-provider.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/rockchip/cpu.h>
 #include <linux/rockchip/rockchip_sip.h>
+
+#define EFUSE_TIMEOUT		10000
 
 #define T_CSB_P_S		0
 #define T_PGENB_P_S		0
@@ -90,6 +94,38 @@
 #define RK3399_STROBE		BIT(1)
 #define RK3399_CSB		BIT(0)
 
+#define RV1106BS_MODE		0x00
+#define RV1106BS_CFG_CTRL	0x04
+#define RV1106BS_AUTO_REQ	0x0c
+#define RV1106BS_INIT_STATUS	0x18
+#define RV1106BS_T_PGMEN_R	0x30
+#define RV1106BS_T_RDEN_R	0x34
+#define RV1106BS_T_E18V_R	0x38
+#define RV1106BS_T_ADDR_R	0x3c
+#define RV1106BS_T_AEN_R	0x40
+#define RV1106BS_DOUT		0x48
+#define RV1106BS_ECC_STATUS	0x50
+#define RV1106BS_AUTO_REQ_EN	BIT(0)
+#define RV1106BS_AUTO_REQ_MASK	GENMASK(16, 16)
+#define RV1106BS_AUTO_READ_DONE	BIT(0)
+#define RV1106BS_ECC_2BIT_ERR	BIT(1)
+#define RV1106BS_CFG_AUTO_READ	BIT(0)
+#define RV1106BS_CFG_ECC_EN	BIT(1)
+#define RV1106BS_CFG_ECC_CD_CE	0x0
+#define RV1106BS_A_SHIFT	8
+#define RV1106BS_A_MASK		0xff
+#define RV1106BS_T_PGMEM_R_L	0x03b
+#define RV1106BS_T_PGMEM_R_S	0x00a
+#define RV1106BS_T_RDEN_R_L	0x023
+#define RV1106BS_T_RDEN_R_S	0x006
+#define RV1106BS_T_E18V_R_L	0x023
+#define RV1106BS_T_E18V_R_S	0x00a
+#define RV1106BS_T_ADDR_R_L	0x01b
+#define RV1106BS_T_ADDR_R_S	0x008
+#define RV1106BS_T_AEN_R_L	0x017
+#define RV1106BS_T_AEN_R_S	0x00a
+#define RV1106BS_NBYTES		2
+
 #define REG_EFUSE_CTRL		0x0000
 #define REG_EFUSE_DOUT		0x0004
 
@@ -101,6 +137,23 @@ struct rockchip_efuse_chip {
 	phys_addr_t phys;
 	struct mutex mutex;
 };
+
+static int rockchip_efuse_wait_status(struct rockchip_efuse_chip *efuse,
+				      unsigned int reg, u32 flag)
+{
+	u32 status = 0;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(efuse->base + reg, status,
+					(status & flag), 1, EFUSE_TIMEOUT);
+	if (ret)
+		return ret;
+
+	/* clean int status */
+	writel(flag, efuse->base + reg);
+
+	return 0;
+}
 
 static void rk1808_efuse_timing_init(void __iomem *base)
 {
@@ -482,6 +535,96 @@ disable_clks:
 	return ret;
 }
 
+static void rv1106bs_efuse_timing_init(void __iomem *base)
+{
+	writel((RV1106BS_T_PGMEM_R_S << 16) | RV1106BS_T_PGMEM_R_L,
+	       base + RV1106BS_T_PGMEN_R);
+	writel((RV1106BS_T_RDEN_R_S << 16) | RV1106BS_T_RDEN_R_L,
+	       base + RV1106BS_T_RDEN_R);
+	writel((RV1106BS_T_E18V_R_S << 16) | RV1106BS_T_E18V_R_L,
+	       base + RV1106BS_T_E18V_R);
+	writel((RV1106BS_T_ADDR_R_S << 16) | RV1106BS_T_ADDR_R_L,
+	       base + RV1106BS_T_ADDR_R);
+	writel((RV1106BS_T_AEN_R_S << 16) | RV1106BS_T_AEN_R_L,
+	       base + RV1106BS_T_AEN_R);
+}
+
+static int rockchip_rv1106bs_efuse_read(void *context, unsigned int offset,
+					void *val, size_t bytes)
+{
+	struct rockchip_efuse_chip *efuse = context;
+	unsigned int addr_start, addr_end, addr_offset, addr_len;
+	u32 out_value, ecc_err;
+	u8 *buf;
+	int ret, i = 0;
+
+	mutex_lock(&efuse->mutex);
+
+	ret = clk_bulk_prepare_enable(efuse->num_clks, efuse->clks);
+	if (ret < 0) {
+		dev_err(efuse->dev, "failed to prepare/enable efuse clk\n");
+		goto out;
+	}
+
+	addr_start = rounddown(offset, RV1106BS_NBYTES) / RV1106BS_NBYTES;
+	addr_end = roundup(offset + bytes, RV1106BS_NBYTES) / RV1106BS_NBYTES;
+	addr_offset = offset % RV1106BS_NBYTES;
+	addr_len = addr_end - addr_start;
+
+	buf = kzalloc(array3_size(addr_len, RV1106BS_NBYTES, sizeof(*buf)),
+		      GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto disable_clks;
+	}
+
+	rv1106bs_efuse_timing_init(efuse->base);
+
+	while (addr_len--) {
+		/* auto mode */
+		writel(0, efuse->base + RV1106BS_MODE);
+		/* cfg ctrl */
+		writel(RV1106BS_CFG_AUTO_READ | RV1106BS_CFG_ECC_EN | RV1106BS_CFG_ECC_CD_CE |
+		       ((addr_start++ & RV1106BS_A_MASK) << RV1106BS_A_SHIFT),
+		       efuse->base + RV1106BS_CFG_CTRL);
+		/* auto mode request enable */
+		writel(RV1106BS_AUTO_REQ_EN | RV1106BS_AUTO_REQ_MASK,
+		       efuse->base + RV1106BS_AUTO_REQ);
+
+		/* wait auto read operation done */
+		ret = rockchip_efuse_wait_status(efuse, RV1106BS_INIT_STATUS,
+						 RV1106BS_AUTO_READ_DONE);
+		if (ret) {
+			dev_err(efuse->dev, "timeout during read setup\n");
+			goto free_buf;
+		}
+
+		out_value = readl(efuse->base + RV1106BS_DOUT);
+
+		/* ecc err check */
+		ecc_err = readl(efuse->base + RV1106BS_ECC_STATUS);
+		if (ecc_err & RV1106BS_ECC_2BIT_ERR) {
+			dev_err(efuse->dev, "ecc two bit error\n");
+			ret = -EIO;
+			goto free_buf;
+		}
+
+		memcpy(&buf[i], &out_value, RV1106BS_NBYTES);
+		i += RV1106BS_NBYTES;
+	}
+
+	memcpy(val, buf + addr_offset, bytes);
+
+free_buf:
+	kfree(buf);
+disable_clks:
+	clk_bulk_disable_unprepare(efuse->num_clks, efuse->clks);
+out:
+	mutex_unlock(&efuse->mutex);
+
+	return ret;
+}
+
 static struct nvmem_config econfig = {
 	.name = "rockchip-efuse",
 	.stride = 1,
@@ -535,6 +678,10 @@ static const struct of_device_id rockchip_efuse_match[] = {
 		.compatible = "rockchip,rk3399-efuse",
 		.data = (void *)&rockchip_rk3399_efuse_read,
 	},
+	{
+		.compatible = "rockchip,rv1106bs-efuse",
+		.data = (void *)&rockchip_rv1106bs_efuse_read,
+	},
 	{ /* sentinel */},
 };
 MODULE_DEVICE_TABLE(of, rockchip_efuse_match);
@@ -552,6 +699,9 @@ static int rockchip_efuse_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to get match data\n");
 		return -EINVAL;
 	}
+
+	if (data == &rockchip_rv1106bs_efuse_read && !soc_is_rv1106bs())
+		return -ENODEV;
 
 	efuse = devm_kzalloc(dev, sizeof(struct rockchip_efuse_chip),
 			     GFP_KERNEL);
