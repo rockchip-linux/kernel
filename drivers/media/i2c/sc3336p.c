@@ -875,9 +875,10 @@ static int sc3336p_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc3336p *sc3336p = to_sc3336p(sd);
-	const struct sc3336p_mode *mode = sc3336p->cur_mode;
+	const struct sc3336p_mode *mode;
 
 	mutex_lock(&sc3336p->mutex);
+	mode = sc3336p->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);

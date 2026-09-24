@@ -857,9 +857,10 @@ static int sc223a_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc223a *sc223a = to_sc223a(sd);
-	const struct sc223a_mode *mode = sc223a->cur_mode;
+	const struct sc223a_mode *mode;
 
 	mutex_lock(&sc223a->mutex);
+	mode = sc223a->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);

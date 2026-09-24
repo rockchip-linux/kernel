@@ -750,9 +750,10 @@ static int sc830ai_get_fmt(struct v4l2_subdev *sd,
 			  struct v4l2_subdev_format *fmt)
 {
 	struct sc830ai *sc830ai = to_sc830ai(sd);
-	const struct sc830ai_mode *mode = sc830ai->cur_mode;
+	const struct sc830ai_mode *mode;
 
 	mutex_lock(&sc830ai->mutex);
+	mode = sc830ai->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);

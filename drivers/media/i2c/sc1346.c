@@ -523,9 +523,10 @@ static int sc1346_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc1346 *sc1346 = to_sc1346(sd);
-	const struct sc1346_mode *mode = sc1346->cur_mode;
+	const struct sc1346_mode *mode;
 
 	mutex_lock(&sc1346->mutex);
+	mode = sc1346->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);

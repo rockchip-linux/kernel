@@ -1190,9 +1190,10 @@ static int sc438hai_get_fmt(struct v4l2_subdev *sd,
 			    struct v4l2_subdev_format *fmt)
 {
 	struct sc438hai *sc438hai = to_sc438hai(sd);
-	const struct sc438hai_mode *mode = sc438hai->cur_mode;
+	const struct sc438hai_mode *mode;
 
 	mutex_lock(&sc438hai->mutex);
+	mode = sc438hai->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
