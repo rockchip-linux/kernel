@@ -69,6 +69,7 @@ struct rk_priv_data {
 	struct clk *clk_phy;
 	struct clk *pclk_xpcs;
 	struct clk *clk_xpcs_eee;
+	unsigned int clk_phy_rate;
 
 	struct reset_control *phy_reset;
 
@@ -2143,6 +2144,138 @@ static const struct rk_gmac_ops rv1106_ops = {
 	.integrated_phy_power = rv1106_integrated_sphy_power,
 };
 
+#define RV1106BS_MAC_CON0			0x500A0
+
+#define RV1106BS_MAC_PHY_INTF_SEL_RMII		GRF_BIT(3)
+#define RV1106BS_MAC_CLK_RMII_GATE		GRF_BIT(4)
+#define RV1106BS_MAC_CLK_RMII_NOGATE		GRF_CLR_BIT(4)
+#define RV1106BS_MAC_CLK_RMII_DIV2		GRF_BIT(5)
+#define RV1106BS_MAC_CLK_RMII_DIV20		GRF_CLR_BIT(5)
+#define RV1106BS_MAC_RKMACPHY_ENABLE		GRF_BIT(15)
+#define RV1106BS_MAC_RKMACPHY_DISABLE		GRF_CLR_BIT(15)
+
+#define RV1106BS_RKMACPHY_GRF_CON0		0x500B4
+#define RV1106BS_RKMACPHY_GRF_CON1		0x500B8
+#define RV1106BS_RKMACPHY_GRF_CON2		0x500BC
+
+#define RV1106BS_RKMACPHY_PHY_ID		(0x200680 << 5)
+#define RV1106BS_RKMACPHY_PHY_ADDR		0x2
+
+#define RV1106BS_RKMACPHY_PHY_REVISION		(0x1 << 6)
+#define RV1106BS_RKMACPHY_PHY_MODEL		(0x10 << 0)
+
+#define RV1106BS_RKMACPHY_DISABLE		0
+#define RV1106BS_RKMACPHY_ENABLE		BIT(31)
+
+#define RV1106BS_RKMACPHY_CLK_SEL_INPUT		0
+#define RV1106BS_RKMACPHY_CLK_SEL_OUTPUT	BIT(8)
+
+#define RV1106BS_RKMACPHY_CLK_24M		0
+#define RV1106BS_RKMACPHY_CLK_50M		BIT(11)
+
+static void rv1106bs_set_to_rmii(struct rk_priv_data *bsp_priv)
+{
+	struct device *dev = &bsp_priv->pdev->dev;
+
+	if (IS_ERR(bsp_priv->grf)) {
+		dev_err(dev, "%s: Missing rockchip,grf property\n", __func__);
+		return;
+	}
+
+	regmap_write(bsp_priv->grf, RV1106BS_MAC_CON0,
+		     RV1106BS_MAC_RKMACPHY_ENABLE);
+
+	regmap_write(bsp_priv->grf, RV1106BS_MAC_CON0,
+		     RV1106BS_MAC_PHY_INTF_SEL_RMII |
+		     RV1106BS_MAC_CLK_RMII_DIV2);
+}
+
+static void rv1106bs_set_rmii_speed(struct rk_priv_data *bsp_priv, int speed)
+{
+	struct device *dev = &bsp_priv->pdev->dev;
+	unsigned int val = 0;
+
+	if (IS_ERR(bsp_priv->grf)) {
+		dev_err(dev, "%s: Missing rockchip,grf property\n", __func__);
+		return;
+	}
+
+	if (speed == 10) {
+		val = RV1106BS_MAC_CLK_RMII_DIV20;
+	} else if (speed == 100) {
+		val = RV1106BS_MAC_CLK_RMII_DIV2;
+	} else {
+		dev_err(dev, "unknown speed value for RMII! speed=%d\n", speed);
+		return;
+	}
+
+	regmap_write(bsp_priv->grf, RV1106BS_MAC_CON0, val);
+}
+
+static void rv1106bs_set_clock_selection(struct rk_priv_data *bsp_priv, bool input,
+					 bool enable)
+{
+	struct device *dev = &bsp_priv->pdev->dev;
+	unsigned int val;
+
+	if (IS_ERR(bsp_priv->grf)) {
+		dev_err(dev, "%s: Missing rockchip,grf property\n", __func__);
+		return;
+	}
+
+	/* only input mode, input is unused */
+	val = enable ? RV1106BS_MAC_CLK_RMII_NOGATE :
+		       RV1106BS_MAC_CLK_RMII_GATE;
+	regmap_write(bsp_priv->grf, RV1106BS_MAC_CON0, val);
+}
+
+static void rv1106bs_integrated_phy_power(struct rk_priv_data *priv, bool up)
+{
+	struct device *dev = &priv->pdev->dev;
+
+	if (IS_ERR(priv->grf) || !priv->phy_reset) {
+		dev_err(dev, "%s: Missing rockchip,grf or phy_reset property\n",
+			__func__);
+		return;
+	}
+
+	if (up) {
+		unsigned int value;
+
+		regmap_write(priv->grf, RV1106BS_RKMACPHY_GRF_CON1,
+			     RV1106BS_RKMACPHY_DISABLE);
+		reset_control_assert(priv->phy_reset);
+		usleep_range(20, 40);
+
+		if (priv->clk_phy_rate == 50000000)
+			value = RV1106BS_RKMACPHY_CLK_50M;
+		else
+			value = RV1106BS_RKMACPHY_CLK_24M;
+		value |= priv->clock_input ? RV1106BS_RKMACPHY_CLK_SEL_INPUT :
+					     RV1106BS_RKMACPHY_CLK_SEL_OUTPUT;
+		regmap_write(priv->grf, RV1106BS_RKMACPHY_GRF_CON2, value);
+
+		regmap_write(priv->grf, RV1106BS_RKMACPHY_GRF_CON0,
+			     RV1106BS_RKMACPHY_PHY_ID | RV1106BS_RKMACPHY_PHY_ADDR);
+
+		value = RV1106BS_RKMACPHY_PHY_REVISION | RV1106BS_RKMACPHY_PHY_MODEL |
+			RV1106BS_RKMACPHY_ENABLE;
+		regmap_write(priv->grf, RV1106BS_RKMACPHY_GRF_CON1, value);
+		usleep_range(100, 120);
+		reset_control_deassert(priv->phy_reset);
+	} else {
+		regmap_write(priv->grf, RV1106BS_RKMACPHY_GRF_CON1,
+			     RV1106BS_RKMACPHY_DISABLE);
+	}
+}
+
+static const struct rk_gmac_ops rv1106bs_ops = {
+	.set_to_rmii = rv1106bs_set_to_rmii,
+	.set_rmii_speed = rv1106bs_set_rmii_speed,
+	.set_clock_selection = rv1106bs_set_clock_selection,
+	.integrated_phy_power = rv1106bs_integrated_phy_power,
+};
+
 #define RV1108_GRF_GMAC_CON0		0X0900
 
 /* RV1108_GRF_GMAC_CON0 */
@@ -2388,7 +2521,19 @@ static int rk_gmac_clk_init(struct plat_stmmacenet_data *plat)
 				dev_err(dev, "Cannot get PHY clock: %d\n", ret);
 				return -EINVAL;
 			}
-			clk_set_rate(bsp_priv->clk_phy, 50000000);
+
+			ret = of_property_read_u32(plat->phy_node, "clock-frequency",
+						   &bsp_priv->clk_phy_rate);
+			if (ret) {
+				dev_dbg(dev, "cannot get clock-frequency, use default 50000000\n");
+				bsp_priv->clk_phy_rate = 50000000;
+			} else if (bsp_priv->clk_phy_rate != 24000000 &&
+				   bsp_priv->clk_phy_rate != 50000000) {
+				dev_warn(dev, "invalid clock-frequency: %u, fallback to 50000000\n",
+					 bsp_priv->clk_phy_rate);
+				bsp_priv->clk_phy_rate = 50000000;
+			}
+			clk_set_rate(bsp_priv->clk_phy, bsp_priv->clk_phy_rate);
 		}
 	}
 
@@ -2995,6 +3140,9 @@ static const struct of_device_id rk_gmac_dwmac_match[] = {
 #endif
 #ifdef CONFIG_CPU_RV1106
 	{ .compatible = "rockchip,rv1106-gmac", .data = &rv1106_ops },
+#endif
+#ifdef CONFIG_CPU_RV1103B
+	{ .compatible = "rockchip,rv1106bs-gmac", .data = &rv1106bs_ops },
 #endif
 #ifdef CONFIG_CPU_RV1108
 	{ .compatible = "rockchip,rv1108-gmac", .data = &rv1108_ops },
