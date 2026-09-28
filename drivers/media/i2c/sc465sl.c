@@ -220,7 +220,10 @@ struct sc465sl {
 	u32			cur_vts;
 	bool			has_init_exp;
 	bool			is_thunderboot;
+	bool			is_thunderboot_ng;
+	bool			is_tb_ref_held;
 	bool			is_first_streamoff;
+	bool			is_regulators_enabled;
 	bool			is_standby;
 	struct preisp_hdrae_exp_s init_hdrae_exp;
 	struct cam_sw_info	*cam_sw_inf;
@@ -1281,9 +1284,10 @@ static int sc465sl_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_format *fmt)
 {
 	struct sc465sl *sc465sl = to_sc465sl(sd);
-	const struct sc465sl_mode *mode = sc465sl->cur_mode;
+	const struct sc465sl_mode *mode;
 
 	mutex_lock(&sc465sl->mutex);
+	mode = sc465sl->cur_mode;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 #ifdef CONFIG_VIDEO_V4L2_SUBDEV_API
 		fmt->format = *v4l2_subdev_get_try_format(sd, cfg, fmt->pad);
@@ -1564,8 +1568,11 @@ static long sc465sl_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc465sl->cur_mode->hdr_mode)
+		mutex_lock(&sc465sl->mutex);
+		if (hdr->hdr_mode == sc465sl->cur_mode->hdr_mode) {
+			mutex_unlock(&sc465sl->mutex);
 			return 0;
+		}
 		w = sc465sl->cur_mode->width;
 		h = sc465sl->cur_mode->height;
 		dst_fps = DIV_ROUND_CLOSEST(sc465sl->cur_mode->max_fps.denominator,
@@ -1610,6 +1617,7 @@ static long sc465sl_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 			__v4l2_ctrl_s_ctrl(sc465sl->link_freq,
 					   dst_link_freq);
 		}
+		mutex_unlock(&sc465sl->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
 		sc465sl_set_hdrae(sc465sl, arg);
@@ -1677,7 +1685,9 @@ static long sc465sl_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKCIS_CMD_SELECT_SETTING:
 		setting = (struct rk_sensor_setting *)arg;
+		mutex_lock(&sc465sl->mutex);
 		ret = sc465sl_set_setting(sc465sl, setting);
+		mutex_unlock(&sc465sl->mutex);
 		break;
 	case RKMODULE_GET_SYNC_MODE:
 		sync_mode = (u32 *)arg;
@@ -1867,6 +1877,10 @@ static int __sc465sl_start_stream(struct sc465sl *sc465sl)
 static int __sc465sl_stop_stream(struct sc465sl *sc465sl)
 {
 	sc465sl->has_init_exp = false;
+	if (sc465sl->is_tb_ref_held) {
+		sc465sl->is_tb_ref_held = false;
+		pm_runtime_put(&sc465sl->client->dev);
+	}
 	if (sc465sl->is_thunderboot)
 		sc465sl->is_first_streamoff = true;
 	return sc465sl_write_reg(sc465sl->client, SC465SL_REG_CTRL_MODE,
@@ -1916,6 +1930,7 @@ static int __sc465sl_power_on(struct sc465sl *sc465sl)
 		dev_err(dev, "Failed to enable regulators\n");
 		goto disable_clk;
 	}
+	sc465sl->is_regulators_enabled = true;
 
 	if (!IS_ERR(sc465sl->reset_gpio))
 		gpiod_set_value_cansleep(sc465sl->reset_gpio, 1);
@@ -1948,6 +1963,11 @@ static void __sc465sl_power_off(struct sc465sl *sc465sl)
 	struct device *dev = &sc465sl->client->dev;
 
 	clk_disable_unprepare(sc465sl->xvclk);
+	if (sc465sl->is_thunderboot_ng) {
+		sc465sl->is_thunderboot_ng = false;
+		/* Extra clk from NG manual power_on; regulator pairs below. */
+		clk_disable_unprepare(sc465sl->xvclk);
+	}
 	if (sc465sl->is_thunderboot) {
 		if (sc465sl->is_first_streamoff) {
 			sc465sl->is_thunderboot = false;
@@ -1959,8 +1979,6 @@ static void __sc465sl_power_off(struct sc465sl *sc465sl)
 
 	if (!IS_ERR(sc465sl->pwdn_gpio))
 		gpiod_set_value_cansleep(sc465sl->pwdn_gpio, 0);
-
-	clk_disable_unprepare(sc465sl->xvclk);
 	if (!IS_ERR(sc465sl->reset_gpio))
 		gpiod_set_value_cansleep(sc465sl->reset_gpio, 0);
 	if (!IS_ERR_OR_NULL(sc465sl->pins_sleep)) {
@@ -1969,7 +1987,10 @@ static void __sc465sl_power_off(struct sc465sl *sc465sl)
 		if (ret < 0)
 			dev_dbg(dev, "could not set pins\n");
 	}
-	regulator_bulk_disable(SC465SL_NUM_SUPPLIES, sc465sl->supplies);
+	if (sc465sl->is_regulators_enabled) {
+		regulator_bulk_disable(SC465SL_NUM_SUPPLIES, sc465sl->supplies);
+		sc465sl->is_regulators_enabled = false;
+	}
 }
 
 static int sc465sl_s_stream(struct v4l2_subdev *sd, int on)
@@ -1987,11 +2008,33 @@ static int sc465sl_s_stream(struct v4l2_subdev *sd, int on)
 	if (on) {
 		if (sc465sl->is_thunderboot && rkisp_tb_get_state() == RKISP_TB_NG) {
 			sc465sl->is_thunderboot = false;
-			__sc465sl_power_on(sc465sl);
+			ret = __sc465sl_power_on(sc465sl);
+			if (ret) {
+				sc465sl->is_thunderboot = true;
+				goto unlock_and_return;
+			}
+			sc465sl->is_thunderboot_ng = true;
 		}
 		ret = pm_runtime_get_sync(&client->dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(&client->dev);
+			if (sc465sl->is_thunderboot_ng) {
+				sc465sl->is_thunderboot_ng = false;
+				sc465sl->is_thunderboot = true;
+				clk_disable_unprepare(sc465sl->xvclk);
+				if (!IS_ERR(sc465sl->pwdn_gpio))
+					gpiod_set_value_cansleep(sc465sl->pwdn_gpio, 0);
+				if (!IS_ERR(sc465sl->reset_gpio))
+					gpiod_set_value_cansleep(sc465sl->reset_gpio, 0);
+				if (!IS_ERR_OR_NULL(sc465sl->pins_sleep))
+					pinctrl_select_state(sc465sl->pinctrl,
+							     sc465sl->pins_sleep);
+				if (sc465sl->is_regulators_enabled) {
+					regulator_bulk_disable(SC465SL_NUM_SUPPLIES,
+							       sc465sl->supplies);
+					sc465sl->is_regulators_enabled = false;
+				}
+			}
 			goto unlock_and_return;
 		}
 		ret = __sc465sl_start_stream(sc465sl);
@@ -2072,7 +2115,7 @@ static int __maybe_unused sc465sl_resume(struct device *dev)
 	if (__v4l2_ctrl_handler_setup(&sc465sl->ctrl_handler))
 		dev_err(dev, "__v4l2_ctrl_handler_setup fail!");
 
-	if (sc465sl->has_init_exp && sc465sl->cur_mode != NO_HDR) {	// hdr mode
+	if (sc465sl->has_init_exp && sc465sl->cur_mode->hdr_mode != NO_HDR) {	// hdr mode
 		ret = sc465sl_ioctl(&sc465sl->subdev, PREISP_CMD_SET_HDRAE_EXP,
 				    &sc465sl->cam_sw_inf->hdr_ae);
 		if (ret) {
@@ -2693,10 +2736,17 @@ static int sc465sl_probe(struct i2c_client *client,
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	if (sc465sl->is_thunderboot)
-		pm_runtime_get_sync(dev);
-	else
+	if (sc465sl->is_thunderboot) {
+		ret = pm_runtime_get_sync(dev);
+		if (ret < 0) {
+			pm_runtime_put_noidle(dev);
+			dev_err(dev, "pm_runtime_get_sync failed(%d)\n", ret);
+			goto err_pm;
+		}
+		sc465sl->is_tb_ref_held = true;
+	} else {
 		pm_runtime_idle(dev);
+	}
 
 	ret = of_property_read_string(dev->of_node, RKMODULE_CAMERA_SYNC_MODE,
 				      &sync_mode_name);
@@ -2724,6 +2774,10 @@ static int sc465sl_probe(struct i2c_client *client,
 
 	return 0;
 
+err_pm:
+	v4l2_async_unregister_subdev(sd);
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 err_clean_entity:
 #if defined(CONFIG_MEDIA_CONTROLLER)
 	media_entity_cleanup(&sd->entity);
@@ -2752,6 +2806,12 @@ static int sc465sl_remove(struct i2c_client *client)
 
 	cam_sw_deinit(sc465sl->cam_sw_inf);
 
+	if (sc465sl->is_tb_ref_held) {
+		sc465sl->is_tb_ref_held = false;
+		sc465sl->is_thunderboot = false;
+		/* Allow __sc465sl_power_off() to run the full teardown. */
+		pm_runtime_put_sync(&client->dev);
+	}
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		__sc465sl_power_off(sc465sl);
