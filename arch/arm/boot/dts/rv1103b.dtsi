@@ -864,14 +864,17 @@
 			rmii_phy: ethernet-phy@2 {
 				compatible = "ethernet-phy-id0044.1400", "ethernet-phy-ieee802.3-c22";
 				reg = <2>;
-				clocks = <&cru CLK_MACPHY>;
-				resets = <&cru SRST_RESETN_MACPHY>;
+				clocks = <&cru CLK_MACPHY>, <&cru PCLK_MACPHY>;
+				clock-names = "clk", "pclk";
+				clock-frequency = <24000000>;
+				resets = <&cru SRST_RESETN_MACPHY>, <&cru SRST_RESETN_MACPHY_S>;
 				phy-is-integrated;
-				nvmem-cells = <&macphy_txlevel>;
-				nvmem-cell-names = "txlevel";
+				nvmem-cells = <&macphy_txlevel>, <&macphy_txamp_s>, <&macphy_adc_offset_s>;
+				nvmem-cell-names = "txlevel", "txamp", "adc_offset";
 				pinctrl-names = "default";
 				pinctrl-0 = <&eth_led_link_pins &eth_led_spd_pins>;
 				bgs,increment = <2>;
+				rockchip,macphy = <&macphy>;
 				rockchip,thermal-zone = "soc-thermal";
 			};
 		};
@@ -1109,6 +1112,11 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&uart2m0_xfer_pins>;
 		status = "disabled";
+	};
+
+	macphy: syscon@208b0000 {
+		compatible = "rockchip,rv1106bs-macphy", "syscon";
+		reg = <0x208b0000 0x1000>;
 	};
 
 	wdt: watchdog@208d0000 {
