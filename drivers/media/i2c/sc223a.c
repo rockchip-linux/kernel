@@ -5,6 +5,7 @@
  * Copyright (C) 2023 Rockchip Electronics Co., Ltd.
  *
  * V0.0X01.0X01 first version
+ * V0.0X01.0X02 split MIPI/DVP mode tables by camera mbus
  */
 
 //#define DEBUG
@@ -28,7 +29,7 @@
 #include <linux/pinctrl/consumer.h>
 #include "../platform/rockchip/isp/rkisp_tb_helper.h"
 
-#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x01)
+#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x02)
 
 #ifndef V4L2_CID_DIGITAL_GAIN
 #define V4L2_CID_DIGITAL_GAIN		V4L2_CID_GAIN
@@ -109,17 +110,6 @@ static const char * const sc223a_supply_names[] = {
 
 #define SC223A_NUM_SUPPLIES ARRAY_SIZE(sc223a_supply_names)
 
-enum sc223a_support_mode_id {
-	SC223A_MIPI_1920X1080 = 0,
-	SC223A_DVP_1920X1080,
-	SC223A_MODE_ID_MAX = SC223A_DVP_1920X1080,
-};
-
-enum sc223a_mode_id {
-	SC223A_MIPI_MODE = 0,
-	SC223A_DVP_MODE,
-};
-
 struct regval {
 	u16 addr;
 	u8 val;
@@ -136,7 +126,6 @@ struct sc223a_mode {
 	const struct regval *reg_list;
 	u32 hdr_mode;
 	u32 vc[PAD_MAX];
-	u8 mode_id;
 };
 
 struct sc223a {
@@ -164,6 +153,9 @@ struct sc223a {
 	bool			streaming;
 	bool			power_on;
 	const struct sc223a_mode *cur_mode;
+	const struct sc223a_mode *support_modes;
+	u32			cfg_num;
+	u32			mbus;
 	u32			module_index;
 	const char		*module_facing;
 	const char		*module_name;
@@ -585,8 +577,8 @@ static const struct regval sc223a_linear_10_1920x1080_dvp_30fps_regs[] = {
 	{REG_NULL, 0x00},
 };
 
-static const struct sc223a_mode supported_modes[] = {
-	[SC223A_MIPI_1920X1080] = {
+static const struct sc223a_mode supported_modes_mipi[] = {
+	{
 		.width = 1920,
 		.height = 1080,
 		.max_fps = {
@@ -599,10 +591,12 @@ static const struct sc223a_mode supported_modes[] = {
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.reg_list = sc223a_linear_10_1920x1080_30fps_regs,
 		.hdr_mode = NO_HDR,
-		.mode_id = SC223A_MIPI_MODE,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
 	},
-	[SC223A_DVP_1920X1080] = {
+};
+
+static const struct sc223a_mode supported_modes_dvp[] = {
+	{
 		.width = 1920,
 		.height = 1080,
 		.max_fps = {
@@ -615,7 +609,6 @@ static const struct sc223a_mode supported_modes[] = {
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR8_1X8,
 		.reg_list = sc223a_linear_10_1920x1080_dvp_30fps_regs,
 		.hdr_mode = NO_HDR,
-		.mode_id = SC223A_DVP_MODE,
 		.vc[PAD0] = 0,
 	},
 };
@@ -790,7 +783,7 @@ static int sc223a_get_reso_dist(const struct sc223a_mode *mode,
 }
 
 static const struct sc223a_mode *
-sc223a_find_best_fit(struct v4l2_subdev_format *fmt)
+sc223a_find_best_fit(struct sc223a *sc223a, struct v4l2_subdev_format *fmt)
 {
 	struct v4l2_mbus_framefmt *framefmt = &fmt->format;
 	int dist;
@@ -798,19 +791,15 @@ sc223a_find_best_fit(struct v4l2_subdev_format *fmt)
 	int cur_best_fit_dist = -1;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-		dist = sc223a_get_reso_dist(&supported_modes[i], framefmt);
+	for (i = 0; i < sc223a->cfg_num; i++) {
+		dist = sc223a_get_reso_dist(&sc223a->support_modes[i], framefmt);
 		if (cur_best_fit_dist == -1 || dist < cur_best_fit_dist) {
 			cur_best_fit_dist = dist;
 			cur_best_fit = i;
-		} else if (dist == cur_best_fit_dist &&
-			   framefmt->code == supported_modes[i].bus_fmt) {
-			cur_best_fit = i;
-			break;
 		}
 	}
 
-	return &supported_modes[cur_best_fit];
+	return &sc223a->support_modes[cur_best_fit];
 }
 
 static int sc223a_set_fmt(struct v4l2_subdev *sd,
@@ -823,7 +812,7 @@ static int sc223a_set_fmt(struct v4l2_subdev *sd,
 
 	mutex_lock(&sc223a->mutex);
 
-	mode = sc223a_find_best_fit(fmt);
+	mode = sc223a_find_best_fit(sc223a, fmt);
 	fmt->format.code = mode->bus_fmt;
 	fmt->format.width = mode->width;
 	fmt->format.height = mode->height;
@@ -899,16 +888,18 @@ static int sc223a_enum_frame_sizes(struct v4l2_subdev *sd,
 				    struct v4l2_subdev_pad_config *cfg,
 				    struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(supported_modes))
+	struct sc223a *sc223a = to_sc223a(sd);
+
+	if (fse->index >= sc223a->cfg_num)
 		return -EINVAL;
 
-	if (fse->code != supported_modes[0].bus_fmt)
+	if (fse->code != sc223a->support_modes[0].bus_fmt)
 		return -EINVAL;
 
-	fse->min_width  = supported_modes[fse->index].width;
-	fse->max_width  = supported_modes[fse->index].width;
-	fse->max_height = supported_modes[fse->index].height;
-	fse->min_height = supported_modes[fse->index].height;
+	fse->min_width  = sc223a->support_modes[fse->index].width;
+	fse->max_width  = sc223a->support_modes[fse->index].width;
+	fse->max_height = sc223a->support_modes[fse->index].height;
+	fse->min_height = sc223a->support_modes[fse->index].height;
 
 	return 0;
 }
@@ -951,8 +942,8 @@ static const struct sc223a_mode *sc223a_find_mode(struct sc223a *sc223a, int fps
 	int cur_fps = 0;
 	int i = 0;
 
-	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-		mode = &supported_modes[i];
+	for (i = 0; i < sc223a->cfg_num; i++) {
+		mode = &sc223a->support_modes[i];
 		if (mode->width == sc223a->cur_mode->width &&
 		    mode->height == sc223a->cur_mode->height &&
 		    mode->hdr_mode == sc223a->cur_mode->hdr_mode &&
@@ -1015,7 +1006,7 @@ static int sc223a_g_mbus_config(struct v4l2_subdev *sd,
 
 	u32 val;
 
-	if (!strcmp(sc223a->mode, CAMERA_MIPI_MODE)) {
+	if (sc223a->mbus == V4L2_MBUS_CSI2_DPHY) {
 		val = 1 << (SC223A_LANES - 1) |
 		      V4L2_MBUS_CSI2_CHANNEL_0 |
 		      V4L2_MBUS_CSI2_CONTINUOUS_CLOCK;
@@ -1026,7 +1017,7 @@ static int sc223a_g_mbus_config(struct v4l2_subdev *sd,
 
 		config->type = V4L2_MBUS_CSI2_DPHY;
 		config->flags = val;
-	} else if (!strcmp(sc223a->mode, CAMERA_DVP_MODE)) {
+	} else if (sc223a->mbus == V4L2_MBUS_PARALLEL) {
 		config->type = V4L2_MBUS_PARALLEL;
 		config->flags = V4L2_MBUS_HSYNC_ACTIVE_HIGH |
 				V4L2_MBUS_VSYNC_ACTIVE_LOW |
@@ -1051,7 +1042,6 @@ static long sc223a_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	struct sc223a *sc223a = to_sc223a(sd);
 	struct rkmodule_hdr_cfg *hdr;
 	u32 i, h, w;
-	u8 mode;
 	long ret = 0;
 	u32 stream = 0;
 	int cur_best_fit = -1;
@@ -1069,21 +1059,21 @@ static long sc223a_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		break;
 	case RKMODULE_SET_HDR_CFG:
 		hdr = (struct rkmodule_hdr_cfg *)arg;
-		if (hdr->hdr_mode == sc223a->cur_mode->hdr_mode)
+		mutex_lock(&sc223a->mutex);
+		if (hdr->hdr_mode == sc223a->cur_mode->hdr_mode) {
+			mutex_unlock(&sc223a->mutex);
 			return 0;
+		}
 		w = sc223a->cur_mode->width;
 		h = sc223a->cur_mode->height;
-		mode = sc223a->cur_mode->mode_id;
 		dst_fps = DIV_ROUND_CLOSEST(sc223a->cur_mode->max_fps.denominator,
 			sc223a->cur_mode->max_fps.numerator);
-		for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-			if (w == supported_modes[i].width &&
-			    h == supported_modes[i].height &&
-			    mode == supported_modes[i].mode_id &&
-			    supported_modes[i].hdr_mode == hdr->hdr_mode &&
-			    supported_modes[i].bus_fmt == sc223a->cur_mode->bus_fmt) {
-				cur_fps = DIV_ROUND_CLOSEST(supported_modes[i].max_fps.denominator,
-					supported_modes[i].max_fps.numerator);
+		for (i = 0; i < sc223a->cfg_num; i++) {
+			if (w == sc223a->support_modes[i].width &&
+			    h == sc223a->support_modes[i].height &&
+			    sc223a->support_modes[i].hdr_mode == hdr->hdr_mode) {
+				cur_fps = DIV_ROUND_CLOSEST(sc223a->support_modes[i].max_fps.denominator,
+					sc223a->support_modes[i].max_fps.numerator);
 				cur_dist = abs(cur_fps - dst_fps);
 				if (cur_best_fit_dist == -1 || cur_dist < cur_best_fit_dist) {
 					cur_best_fit_dist = cur_dist;
@@ -1100,7 +1090,7 @@ static long sc223a_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 				hdr->hdr_mode, w, h);
 			ret = -EINVAL;
 		} else {
-			sc223a->cur_mode = &supported_modes[cur_best_fit];
+			sc223a->cur_mode = &sc223a->support_modes[cur_best_fit];
 			w = sc223a->cur_mode->hts_def - sc223a->cur_mode->width;
 			h = sc223a->cur_mode->vts_def - sc223a->cur_mode->height;
 			__v4l2_ctrl_modify_range(sc223a->hblank, w, w, 1, w);
@@ -1108,6 +1098,7 @@ static long sc223a_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 						 SC223A_VTS_MAX - sc223a->cur_mode->height, 1, h);
 			sc223a->cur_fps = sc223a->cur_mode->max_fps;
 		}
+		mutex_unlock(&sc223a->mutex);
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
 		break;
@@ -1451,7 +1442,7 @@ static int sc223a_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 	struct sc223a *sc223a = to_sc223a(sd);
 	struct v4l2_mbus_framefmt *try_fmt =
 				v4l2_subdev_get_try_format(sd, fh->pad, 0);
-	const struct sc223a_mode *def_mode = &supported_modes[0];
+	const struct sc223a_mode *def_mode = sc223a->cur_mode;
 
 	mutex_lock(&sc223a->mutex);
 	/* Initialize try_fmt */
@@ -1471,14 +1462,16 @@ static int sc223a_enum_frame_interval(struct v4l2_subdev *sd,
 				       struct v4l2_subdev_pad_config *cfg,
 				       struct v4l2_subdev_frame_interval_enum *fie)
 {
-	if (fie->index >= ARRAY_SIZE(supported_modes))
+	struct sc223a *sc223a = to_sc223a(sd);
+
+	if (fie->index >= sc223a->cfg_num)
 		return -EINVAL;
 
-	fie->code = supported_modes[fie->index].bus_fmt;
-	fie->width = supported_modes[fie->index].width;
-	fie->height = supported_modes[fie->index].height;
-	fie->interval = supported_modes[fie->index].max_fps;
-	fie->reserved[0] = supported_modes[fie->index].hdr_mode;
+	fie->code = sc223a->support_modes[fie->index].bus_fmt;
+	fie->width = sc223a->support_modes[fie->index].width;
+	fie->height = sc223a->support_modes[fie->index].height;
+	fie->interval = sc223a->support_modes[fie->index].max_fps;
+	fie->reserved[0] = sc223a->support_modes[fie->index].hdr_mode;
 	return 0;
 }
 
@@ -1642,14 +1635,14 @@ static int sc223a_initialize_controls(struct sc223a *sc223a)
 		return ret;
 	handler->lock = &sc223a->mutex;
 
-	if (!strcmp(sc223a->mode, CAMERA_MIPI_MODE)) {
+	if (sc223a->mbus == V4L2_MBUS_CSI2_DPHY) {
 		ctrl = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
 					      0, 0, link_freq_menu_items);
 		if (ctrl)
 			ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 		v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
 				  0, PIXEL_RATE_WITH_405M_10BIT, 1, PIXEL_RATE_WITH_405M_10BIT);
-	} else if (!strcmp(sc223a->mode, CAMERA_DVP_MODE)) {
+	} else if (sc223a->mbus == V4L2_MBUS_PARALLEL) {
 		v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
 				  0, SC223A_PIXEL_RATE, 1, SC223A_PIXEL_RATE);
 	}
@@ -1777,17 +1770,25 @@ static int sc223a_probe(struct i2c_client *client,
 
 	sc223a->client = client;
 	if (!strcmp(sc223a->mode, CAMERA_MIPI_MODE)) {
-		for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
-			if (hdr_mode == supported_modes[i].hdr_mode) {
-				sc223a->cur_mode = &supported_modes[i];
-				break;
-			}
-		}
-		if (i == ARRAY_SIZE(supported_modes))
-			sc223a->cur_mode = &supported_modes[SC223A_MIPI_1920X1080];
+		sc223a->support_modes = supported_modes_mipi;
+		sc223a->cfg_num = ARRAY_SIZE(supported_modes_mipi);
+		sc223a->mbus = V4L2_MBUS_CSI2_DPHY;
 	} else if (!strcmp(sc223a->mode, CAMERA_DVP_MODE)) {
-		sc223a->cur_mode = &supported_modes[SC223A_DVP_1920X1080];
+		sc223a->support_modes = supported_modes_dvp;
+		sc223a->cfg_num = ARRAY_SIZE(supported_modes_dvp);
+		sc223a->mbus = V4L2_MBUS_PARALLEL;
+	} else {
+		dev_err(dev, "unsupported camera mode: %s\n", sc223a->mode);
+		return -EINVAL;
 	}
+	for (i = 0; i < sc223a->cfg_num; i++) {
+		if (hdr_mode == sc223a->support_modes[i].hdr_mode) {
+			sc223a->cur_mode = &sc223a->support_modes[i];
+			break;
+		}
+	}
+	if (i == sc223a->cfg_num)
+		sc223a->cur_mode = &sc223a->support_modes[0];
 
 	sc223a->xvclk = devm_clk_get(dev, "xvclk");
 	if (IS_ERR(sc223a->xvclk)) {
