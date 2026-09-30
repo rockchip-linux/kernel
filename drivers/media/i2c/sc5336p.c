@@ -654,12 +654,8 @@ static int sc5336p_set_hdrae(struct sc5336p *sc5336p,
 		l_exp_time = m_exp_time;
 	}
 
-	/* half-line units: 2*vts - (3e23~3e24) - 16 */
-	if (sc5336p->cur_vts > (318 + 16) / 2)
-		l_exp_max = 2 * sc5336p->cur_vts - 318 - 16;
-	/* set exposure */
-	l_exp_time = l_exp_time * 2;
-	s_exp_time = s_exp_time * 2;
+	l_exp_max = sc5336p->cur_vts - 318 - 16; // vts-(3e23~3e24)-16
+	/* 0x3e00/01/02 unit is 1 line (SmartSens), AE already gives lines */
 	if (l_exp_time > l_exp_max)
 		l_exp_time = l_exp_max;
 	if (s_exp_time > 302)	/* (3e23~3e24)-16 */
@@ -1822,8 +1818,8 @@ static int sc5336p_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_EXPOSURE:
 		dev_dbg(&client->dev, "set exposure 0x%x\n", ctrl->val);
 		if (sc5336p->cur_mode->hdr_mode == NO_HDR) {
-			val = ctrl->val << 1;
-			/* 4 least significant bits of expsoure are fractional part */
+			/* 0x3e00/01/02 unit is 1 line (SmartSens), V4L2 val is already lines */
+			val = ctrl->val;
 			ret = sc5336p_write_reg(sc5336p->client,
 						SC5336P_REG_EXPOSURE_H,
 						SC5336P_REG_VALUE_08BIT,
