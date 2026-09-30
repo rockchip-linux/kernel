@@ -3412,7 +3412,7 @@ static int sc450ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_VBLANK:
 		/* Update max exposure while meeting expected vblanking */
-		max = sc450ai->cur_mode->height + ctrl->val - 5;
+		max = sc450ai->cur_mode->height + ctrl->val - 8;
 		__v4l2_ctrl_modify_range(sc450ai->exposure,
 					 sc450ai->exposure->minimum, max,
 					 sc450ai->exposure->step,
