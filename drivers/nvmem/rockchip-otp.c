@@ -967,6 +967,9 @@ static int rockchip_otp_probe(struct platform_device *pdev)
 	if (soc_is_px30s() || soc_is_rk3308bs())
 		data = &px30s_data;
 
+	if (data == &rv1103b_data && soc_is_rv1106bs())
+		return -ENODEV;
+
 	otp = devm_kzalloc(&pdev->dev, sizeof(struct rockchip_otp),
 			   GFP_KERNEL);
 	if (!otp)
