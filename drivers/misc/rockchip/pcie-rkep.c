@@ -119,6 +119,7 @@ struct pcie_rkep {
 	void __iomem *bar4;
 	struct pcie_rkep_irq_context irq_ctx[RKEP_NUM_IRQ_VECTORS];
 	int irq_valid;
+	int obj_irq;
 	u8 gen;
 	u8 lanes;
 
@@ -1434,7 +1435,7 @@ static irqreturn_t pcie_rkep_pcie_interrupt(int irq, void *context)
 	/*
 	 * The irq 0 is the dedicated interrupt for obj to issue remote rc device.
 	 */
-	if (irq == pci_irq_vector(pcie_rkep->pdev, PCIe_CLIENT_MSI_IRQ_OBJ))
+	if (irq == pcie_rkep->obj_irq)
 		pcie_rkep_obj_handler(pcie_rkep, pdev);
 
 	return IRQ_HANDLED;
@@ -1451,6 +1452,7 @@ static void pcie_rkep_release_irq(struct pcie_rkep *pcie_rkep)
 		pci_free_irq_vectors(pcie_rkep->pdev);
 	}
 	pcie_rkep->irq_valid = 0;
+	pcie_rkep->obj_irq = 0;
 }
 
 static int pcie_rkep_request_irq(struct pcie_rkep *pcie_rkep, u32 irq_type)
@@ -1463,6 +1465,13 @@ static int pcie_rkep_request_irq(struct pcie_rkep *pcie_rkep, u32 irq_type)
 
 	if (nvec != RKEP_NUM_IRQ_VECTORS)
 		dev_err(&pcie_rkep->pdev->dev, "only allocate %d irq interrupt, irq_type=%d\n", nvec, irq_type);
+
+	pcie_rkep->obj_irq = pci_irq_vector(pcie_rkep->pdev, PCIe_CLIENT_MSI_IRQ_OBJ);
+	if (pcie_rkep->obj_irq <= 0) {
+		pci_free_irq_vectors(pcie_rkep->pdev);
+		dev_err(&pcie_rkep->pdev->dev, "invalid obj irq %d\n", pcie_rkep->obj_irq);
+		return pcie_rkep->obj_irq;
+	}
 
 	pcie_rkep->irq_valid = 0;
 	for (i = 0; i < nvec; i++) {
