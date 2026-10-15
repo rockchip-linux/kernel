@@ -289,6 +289,7 @@
 
 		nvmem-cells = <&cpu_leakage_s>, <&cpu_opp_info_s>;
 		nvmem-cell-names = "leakage", "opp-info";
+		phandle = <&cpu0_opp_table_s>; /* for U-Boot */
 
 		opp-594000000 {
 			opp-hz = /bits/ 64 <594000000>;
@@ -975,10 +976,12 @@
 		/* Data cells */
 		cpu_code_s: cpu-code@2 {
 			reg = <0x02 0x2>;
+			phandle = <&cpu_code_s>; /* for U-Boot */
 		};
 		efuse_cpu_version_s: cpu-version@8 {
 			reg = <0x08 0x1>;
 			bits = <3 3>;
+			phandle = <&efuse_cpu_version_s>; /* for U-Boot */
 		};
 		cpu_npu_mbist_vmin_s: mbist-vmin@9 {
 			reg = <0x9 0x1>;
@@ -986,6 +989,7 @@
 		};
 		efuse_id_s: id@a {
 			reg = <0x0a 0x10>;
+			phandle = <&efuse_id_s>; /* for U-Boot */
 		};
 		cpu_leakage_s: cpu-leakage@1a {
 			reg = <0x1a 0x1>;
@@ -995,10 +999,12 @@
 		};
 		cpu_tsadc_trim_l_s: cpu-tsadc-trim-l@1c {
 			reg = <0x1c 0x1>;
+			phandle = <&cpu_tsadc_trim_l_s>; /* for U-Boot */
 		};
 		cpu_tsadc_trim_h_s: cpu-tsadc-trim-h@1d {
 			reg = <0x1d 0x1>;
 			bits = <0 2>;
+			phandle = <&cpu_tsadc_trim_h_s>; /* for U-Boot */
 		};
 		macphy_txamp_s: macphy-txamp@2d {
 			reg = <0x2d 0x2>;
@@ -1014,9 +1020,11 @@
 		};
 		cpu_opp_info_s: cpu-opp-info@3c {
 			reg = <0x3c 0x6>;
+			phandle = <&cpu_opp_info_s>; /* for U-Boot */
 		};
 		npu_opp_info_s: npu-opp-info@48 {
 			reg = <0x48 0x6>;
+			phandle = <&npu_opp_info_s>; /* for U-Boot */
 		};
 	};
 
@@ -1676,6 +1684,7 @@
 
 		nvmem-cells = <&cpu_leakage_s>, <&npu_opp_info_s>;
 		nvmem-cell-names = "leakage", "opp-info";
+		phandle = <&npu_opp_table_s>; /* for U-Boot */
 
 		opp-594000000 {
 			opp-hz = /bits/ 64 <594000000>;
