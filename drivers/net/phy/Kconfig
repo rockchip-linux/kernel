@@ -261,6 +261,15 @@ config RENESAS_PHY
 	help
 	  Supports the Renesas PHYs uPD60620 and uPD60620A.
 
+config ROCKCHIP_FEPHY
+	tristate "Driver for Rockchip Fast Ethernet PHYs"
+	depends on OF && (MFD_SYSCON || COMPILE_TEST)
+	help
+	  Currently supports the integrated Fast Ethernet PHY (10/100M)
+	  found on Rockchip RV1103B/RV1106BS SoCs, including tx amplitude
+	  and ADC offset calibration from nvmem, low-power idle polling
+	  and optional Wake-on-LAN.
+
 config ROCKCHIP_PHY
 	tristate "Rockchip Ethernet PHYs"
 	help
