@@ -344,6 +344,15 @@ static const struct spinand_info winbond_spinand_table[] = {
 					      &update_cache_variants),
 		     0,
 		     SPINAND_ECCINFO(&w25n08lw_ooblayout, w25n02kv_ecc_get_status)),
+	SPINAND_INFO("W25N08LVZEIG",
+		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x8C, 0x24),
+		     NAND_MEMORG(1, 4096, 256, 64, 4096, 40, 1, 1, 1),
+		     NAND_ECCREQ(8, 512),
+		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+					      &write_cache_variants,
+					      &update_cache_variants),
+		     0,
+		     SPINAND_ECCINFO(&w25n04lw_ooblayout, w25n02kv_ecc_get_status)),
 };
 
 static int winbond_spinand_init(struct spinand_device *spinand)
@@ -369,7 +378,8 @@ static int winbond_spinand_init(struct spinand_device *spinand)
 
 	/* W25N0xLV disable BRC in default */
 	if ((spinand->id.data[1] == 0x8b && spinand->id.data[2] == 0x23) ||
-	    (spinand->id.data[1] == 0x8a && spinand->id.data[2] == 0x22)) {
+	    (spinand->id.data[1] == 0x8a && spinand->id.data[2] == 0x22) ||
+	    (spinand->id.data[1] == 0x8c && spinand->id.data[2] == 0x24)) {
 		spinand_upd_cfg(spinand, WINBOND_CFG_BRC_READ, 0);
 		dev_info(&spinand->spimem->spi->dev, "Disable BRC in default\n");
 	}
