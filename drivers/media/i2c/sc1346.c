@@ -36,9 +36,9 @@
 
 #define SC1346_LANES			1
 #define SC1346_BITS_PER_SAMPLE		10
-#define SC1346_LINK_FREQ_375		371250000
+#define SC1346_LINK_FREQ_185M		185625000	/* CSI clock; DDR data rate 371.25Mbps */
 
-#define PIXEL_RATE_WITH_375M_10BIT	(SC1346_LINK_FREQ_375 * 2 * \
+#define PIXEL_RATE_WITH_185M_10BIT	(SC1346_LINK_FREQ_185M * 2 * \
 					SC1346_LANES / SC1346_BITS_PER_SAMPLE)
 #define SC1346_XVCLK_FREQ		27000000
 
@@ -169,7 +169,7 @@ static const struct regval sc1346_global_regs[] = {
 /*
  * Xclk 27Mhz
  * max_framerate 30fps
- * mipi_datarate per lane 371.25Mbps, 1lane
+ * MIPI CSI clock 185.625MHz (DDR data rate 371.25Mbps), 1lane
  */
 static const struct regval sc1346_linear_10_1280x720_regs[] = {
 	{0x0103, 0x01},
@@ -252,12 +252,16 @@ static const struct regval sc1346_linear_10_1280x720_regs[] = {
 	{0x391f, 0x41},
 	{0x3933, 0x80},
 	{0x3934, 0x02},
+	{0x3935, 0x02},
+	{0x3936, 0x00},
 	{0x3937, 0x74},
+	{0x3938, 0x75},
 	{0x3939, 0x0f},
-	{0x393a, 0xd4},
+	{0x393a, 0xf0},
+	{0x393b, 0x0f},
+	{0x393c, 0xfb},
 	{0x3e01, 0x2e},
 	{0x3e02, 0xa0},
-	{0x440e, 0x02},
 	{0x4509, 0x20},
 	{0x450d, 0x28},
 	{0x5780, 0x66},
@@ -290,7 +294,7 @@ static const u32 bus_code[] = {
 };
 
 static const s64 link_freq_menu_items[] = {
-	SC1346_LINK_FREQ_375
+	SC1346_LINK_FREQ_185M
 };
 
 static const char * const sc1346_test_pattern_menu[] = {
@@ -1294,7 +1298,7 @@ static int sc1346_initialize_controls(struct sc1346 *sc1346)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
-			  0, PIXEL_RATE_WITH_375M_10BIT, 1, PIXEL_RATE_WITH_375M_10BIT);
+			  0, PIXEL_RATE_WITH_185M_10BIT, 1, PIXEL_RATE_WITH_185M_10BIT);
 
 	h_blank = mode->hts_def - mode->width;
 	sc1346->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
