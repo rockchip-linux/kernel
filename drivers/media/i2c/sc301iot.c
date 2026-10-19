@@ -16,6 +16,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 #include <linux/slab.h>
+#include <linux/math64.h>
 #include <linux/version.h>
 #include <linux/rk-camera-module.h>
 #include <linux/rk-preisp.h>
@@ -26,7 +27,7 @@
 #include <linux/pinctrl/consumer.h>
 #include "../platform/rockchip/isp/rkisp_tb_helper.h"
 
-#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x00)
+#define DRIVER_VERSION			KERNEL_VERSION(0, 0x01, 0x02)
 
 #ifndef V4L2_CID_DIGITAL_GAIN
 #define V4L2_CID_DIGITAL_GAIN		V4L2_CID_GAIN
@@ -34,11 +35,16 @@
 
 #define SC301IOT_LANES			2
 #define SC301IOT_BITS_PER_SAMPLE		10
-#define SC301IOT_LINK_FREQ_594		540000000// 540Mbps
+/* LINK_FREQ = MIPI Mbps / 2 */
+#define SC301IOT_LINK_FREQ_270		270000000	/* 540Mbps/lane, linear */
+#define SC301IOT_LINK_FREQ_540		540000000	/* 1080Mbps/lane, HDR */
 
 /* pixel rate = link frequency * 2 * lanes / BITS_PER_SAMPLE */
-#define PIXEL_RATE_WITH_594M_10BIT	(SC301IOT_LINK_FREQ_594 / SC301IOT_BITS_PER_SAMPLE * \
-						2 * SC301IOT_LANES)
+#define PIXEL_RATE_WITH_270M_10BIT	(SC301IOT_LINK_FREQ_270 / \
+					 SC301IOT_BITS_PER_SAMPLE * 2 * SC301IOT_LANES)
+#define PIXEL_RATE_WITH_540M_10BIT	(SC301IOT_LINK_FREQ_540 / \
+					 SC301IOT_BITS_PER_SAMPLE * 2 * SC301IOT_LANES)
+#define SC301IOT_MAX_PIXEL_RATE		PIXEL_RATE_WITH_540M_10BIT
 #define SC301IOT_XVCLK_FREQ		24000000
 
 
@@ -133,6 +139,7 @@ struct sc301iot_mode {
 	u32 hts_def;
 	u32 vts_def;
 	u32 exp_def;
+	u32 mipi_freq_idx;
 	const struct regval *reg_list;
 	u32 hdr_mode;
 	u32 vc[PAD_MAX];
@@ -157,6 +164,8 @@ struct sc301iot {
 	struct v4l2_ctrl	*digi_gain;
 	struct v4l2_ctrl	*hblank;
 	struct v4l2_ctrl	*vblank;
+	struct v4l2_ctrl	*link_freq;
+	struct v4l2_ctrl	*pixel_rate;
 	struct v4l2_ctrl	*test_pattern;
 	struct mutex		mutex;
 	struct v4l2_fract	cur_fps;
@@ -207,7 +216,8 @@ static const struct regval sc301iot_linear_10_2048x1536_regs[] = {
 	{0x320f, 0x40},
 	{0x3214, 0x11},
 	{0x3215, 0x11},
-	// {0x3223, 0xc0},
+	{0x3223, 0xd0},
+	{0x3231, 0x01},
 	{0x3253, 0x0c},
 	{0x3274, 0x09},
 	{0x3301, 0x08},
@@ -265,6 +275,7 @@ static const struct regval sc301iot_linear_10_2048x1536_regs[] = {
 	{0x3637, 0x4d},
 	{0x3638, 0xcb},
 	{0x363a, 0x8b},
+	{0x363b, 0x02},
 	{0x363c, 0x08},
 	{0x3640, 0x00},
 	{0x3641, 0x38},
@@ -272,7 +283,7 @@ static const struct regval sc301iot_linear_10_2048x1536_regs[] = {
 	{0x3674, 0xc0},
 	{0x3675, 0xb0},
 	{0x3676, 0xa0},
-	{0x3677, 0x83},
+	{0x3677, 0x85},
 	{0x3678, 0x87},
 	{0x3679, 0x8a},
 	{0x367c, 0x49},
@@ -294,7 +305,7 @@ static const struct regval sc301iot_linear_10_2048x1536_regs[] = {
 	{0x36ec, 0x1c},
 	{0x36ed, 0x25},
 	{0x370f, 0x01},
-	{0x3714, 0x00},
+	{0x3714, 0x80},
 	{0x3722, 0x09},
 	{0x3724, 0x41},
 	{0x3725, 0xc1},
@@ -366,7 +377,8 @@ static const struct regval sc301iot_hdr_10_2048x1536_regs[] = {
 	{0x320f, 0x80},
 	{0x3214, 0x11},
 	{0x3215, 0x11},
-	// {0x3223, 0xc0},
+	{0x3223, 0xd0},
+	{0x3231, 0x01},
 	{0x3250, 0xff},
 	{0x3253, 0x0c},
 	{0x3274, 0x09},
@@ -428,13 +440,14 @@ static const struct regval sc301iot_hdr_10_2048x1536_regs[] = {
 	{0x3637, 0x4d},
 	{0x3638, 0xcb},
 	{0x363a, 0x8b},
+	{0x363b, 0x02},
 	{0x363c, 0x08},
 	{0x3641, 0x38},
 	{0x3670, 0x4e},
 	{0x3674, 0xc0},
 	{0x3675, 0xa0},
 	{0x3676, 0x90},
-	{0x3677, 0x83},
+	{0x3677, 0x85},
 	{0x3678, 0x86},
 	{0x3679, 0x89},
 	{0x367c, 0x48},
@@ -456,7 +469,7 @@ static const struct regval sc301iot_hdr_10_2048x1536_regs[] = {
 	{0x36ec, 0x0c},
 	{0x36ed, 0x25},
 	{0x370f, 0x01},
-	{0x3714, 0x00},
+	{0x3714, 0x80},
 	{0x3722, 0x01},
 	{0x3724, 0x41},
 	{0x3725, 0xc1},
@@ -531,7 +544,8 @@ static const struct regval sc301iot_linear_10_1536x1536_regs[] = {
 	{0x3210, 0x01},
 	{0x3214, 0x11},
 	{0x3215, 0x11},
-	// {0x3223, 0xc0},
+	{0x3223, 0xd0},
+	{0x3231, 0x01},
 	{0x3253, 0x0c},
 	{0x3274, 0x09},
 	{0x3301, 0x08},
@@ -589,6 +603,7 @@ static const struct regval sc301iot_linear_10_1536x1536_regs[] = {
 	{0x3637, 0x4d},
 	{0x3638, 0xcb},
 	{0x363a, 0x8b},
+	{0x363b, 0x02},
 	{0x363c, 0x08},
 	{0x3640, 0x00},
 	{0x3641, 0x38},
@@ -596,7 +611,7 @@ static const struct regval sc301iot_linear_10_1536x1536_regs[] = {
 	{0x3674, 0xc0},
 	{0x3675, 0xb0},
 	{0x3676, 0xa0},
-	{0x3677, 0x83},
+	{0x3677, 0x85},
 	{0x3678, 0x87},
 	{0x3679, 0x8a},
 	{0x367c, 0x49},
@@ -618,7 +633,7 @@ static const struct regval sc301iot_linear_10_1536x1536_regs[] = {
 	{0x36ec, 0x1c},
 	{0x36ed, 0x25},
 	{0x370f, 0x01},
-	{0x3714, 0x00},
+	{0x3714, 0x80},
 	{0x3722, 0x09},
 	{0x3724, 0x41},
 	{0x3725, 0xc1},
@@ -669,9 +684,9 @@ static const struct regval sc301iot_linear_10_1536x1536_regs[] = {
  * mipi_datarate per lane 1080Mbps, HDR 2lane
  */
 static const struct regval sc301iot_hdr_10_1536x1536_regs[] = {
-	{0x0103,  0x01},
+	{0x0103, 0x01},
 	{0x0100, 0x00},
-	{0x36e9,  0x80},
+	{0x36e9, 0x80},
 	{0x37f9, 0x80},
 	{0x301c, 0x78},
 	{0x301f, 0x12},
@@ -687,7 +702,8 @@ static const struct regval sc301iot_hdr_10_1536x1536_regs[] = {
 	{0x3210, 0x01},
 	{0x3214, 0x11},
 	{0x3215, 0x11},
-	// {0x3223, 0xc0},
+	{0x3223, 0xd0},
+	{0x3231, 0x01},
 	{0x3250, 0xff},
 	{0x3253, 0x0c},
 	{0x3274, 0x09},
@@ -749,13 +765,14 @@ static const struct regval sc301iot_hdr_10_1536x1536_regs[] = {
 	{0x3637, 0x4d},
 	{0x3638, 0xcb},
 	{0x363a, 0x8b},
+	{0x363b, 0x02},
 	{0x363c, 0x08},
 	{0x3641, 0x38},
 	{0x3670, 0x4e},
 	{0x3674, 0xc0},
 	{0x3675, 0xa0},
 	{0x3676, 0x90},
-	{0x3677, 0x83},
+	{0x3677, 0x85},
 	{0x3678, 0x86},
 	{0x3679, 0x89},
 	{0x367c, 0x48},
@@ -777,7 +794,7 @@ static const struct regval sc301iot_hdr_10_1536x1536_regs[] = {
 	{0x36ec, 0x0c},
 	{0x36ed, 0x25},
 	{0x370f, 0x01},
-	{0x3714, 0x00},
+	{0x3714, 0x80},
 	{0x3722, 0x01},
 	{0x3724, 0x41},
 	{0x3725, 0xc1},
@@ -840,6 +857,7 @@ static const struct sc301iot_mode supported_modes[] = {
 		.hts_def = 0x8ca,
 		.vts_def = 0x640,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.mipi_freq_idx = 0,
 		.reg_list = sc301iot_linear_10_2048x1536_regs,
 		.hdr_mode = NO_HDR,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
@@ -854,6 +872,7 @@ static const struct sc301iot_mode supported_modes[] = {
 		.hts_def = 0x8ca,
 		.vts_def = 0xc80,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.mipi_freq_idx = 1,
 		.reg_list = sc301iot_hdr_10_2048x1536_regs,
 		.hdr_mode = HDR_X2,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_1,
@@ -871,6 +890,7 @@ static const struct sc301iot_mode supported_modes[] = {
 		.hts_def = 0x8ca,
 		.vts_def = 0x640,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.mipi_freq_idx = 0,
 		.reg_list = sc301iot_linear_10_1536x1536_regs,
 		.hdr_mode = NO_HDR,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_0,
@@ -885,6 +905,7 @@ static const struct sc301iot_mode supported_modes[] = {
 		.hts_def = 0x8ca,
 		.vts_def = 0xc80,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
+		.mipi_freq_idx = 1,
 		.reg_list = sc301iot_hdr_10_1536x1536_regs,
 		.hdr_mode = HDR_X2,
 		.vc[PAD0] = V4L2_MBUS_CSI2_CHANNEL_1,
@@ -899,7 +920,8 @@ static const u32 bus_code[] = {
 };
 
 static const s64 link_freq_menu_items[] = {
-	SC301IOT_LINK_FREQ_594
+	SC301IOT_LINK_FREQ_270,
+	SC301IOT_LINK_FREQ_540,
 };
 
 static const char * const sc301iot_test_pattern_menu[] = {
@@ -1163,6 +1185,29 @@ sc301iot_find_best_fit(struct v4l2_subdev_format *fmt)
 	return &supported_modes[cur_best_fit];
 }
 
+static int sc301iot_update_link_freq_ctrl(struct sc301iot *sc301iot,
+					  const struct sc301iot_mode *mode)
+{
+	s64 pixel_rate;
+
+	if (mode->mipi_freq_idx >= ARRAY_SIZE(link_freq_menu_items)) {
+		dev_err(&sc301iot->client->dev,
+			"mipi_freq_idx %u out of range\n",
+			mode->mipi_freq_idx);
+		return -EINVAL;
+	}
+
+	pixel_rate = div_s64(link_freq_menu_items[mode->mipi_freq_idx],
+			     SC301IOT_BITS_PER_SAMPLE) * 2 * SC301IOT_LANES;
+
+	if (sc301iot->link_freq)
+		__v4l2_ctrl_s_ctrl(sc301iot->link_freq, mode->mipi_freq_idx);
+	if (sc301iot->pixel_rate)
+		__v4l2_ctrl_s_ctrl_int64(sc301iot->pixel_rate, pixel_rate);
+
+	return 0;
+}
+
 static int sc301iot_set_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_pad_config *cfg,
 			   struct v4l2_subdev_format *fmt)
@@ -1170,6 +1215,7 @@ static int sc301iot_set_fmt(struct v4l2_subdev *sd,
 	struct sc301iot *sc301iot = to_sc301iot(sd);
 	const struct sc301iot_mode *mode;
 	s64 h_blank, vblank_def;
+	int ret;
 
 	mutex_lock(&sc301iot->mutex);
 
@@ -1186,6 +1232,11 @@ static int sc301iot_set_fmt(struct v4l2_subdev *sd,
 		return -ENOTTY;
 #endif
 	} else {
+		ret = sc301iot_update_link_freq_ctrl(sc301iot, mode);
+		if (ret) {
+			mutex_unlock(&sc301iot->mutex);
+			return ret;
+		}
 		sc301iot->cur_mode = mode;
 		h_blank = mode->hts_def - mode->width;
 		__v4l2_ctrl_modify_range(sc301iot->hblank, h_blank,
@@ -1340,6 +1391,7 @@ static long sc301iot_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	struct sc301iot *sc301iot = to_sc301iot(sd);
 	struct rkmodule_hdr_cfg *hdr;
 	struct rkmodule_channel_info *ch_info;
+	const struct sc301iot_mode *mode;
 	u32 i, h, w;
 	long ret = 0;
 	u32 stream = 0;
@@ -1388,15 +1440,19 @@ static long sc301iot_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 				hdr->hdr_mode, w, h);
 			ret = -EINVAL;
 		} else {
-			sc301iot->cur_mode = &supported_modes[cur_best_fit];
-			w = sc301iot->cur_mode->hts_def - sc301iot->cur_mode->width;
-			h = sc301iot->cur_mode->vts_def - sc301iot->cur_mode->height;
-			__v4l2_ctrl_modify_range(sc301iot->hblank, w, w, 1, w);
-			__v4l2_ctrl_modify_range(sc301iot->vblank,
-				h,
-				SC301IOT_VTS_MAX - sc301iot->cur_mode->height, 1, h);
-			sc301iot->cur_fps = sc301iot->cur_mode->max_fps;
-			sc301iot->cur_vts = sc301iot->cur_mode->vts_def;
+			mode = &supported_modes[cur_best_fit];
+			ret = sc301iot_update_link_freq_ctrl(sc301iot, mode);
+			if (!ret) {
+				sc301iot->cur_mode = mode;
+				w = mode->hts_def - mode->width;
+				h = mode->vts_def - mode->height;
+				__v4l2_ctrl_modify_range(sc301iot->hblank, w, w, 1, w);
+				__v4l2_ctrl_modify_range(sc301iot->vblank, h,
+							 SC301IOT_VTS_MAX - mode->height,
+							 1, h);
+				sc301iot->cur_fps = mode->max_fps;
+				sc301iot->cur_vts = mode->vts_def;
+			}
 		}
 		break;
 	case PREISP_CMD_SET_HDRAE_EXP:
@@ -2018,7 +2074,6 @@ static int sc301iot_initialize_controls(struct sc301iot *sc301iot)
 {
 	const struct sc301iot_mode *mode;
 	struct v4l2_ctrl_handler *handler;
-	struct v4l2_ctrl *ctrl;
 	s64 exposure_max, vblank_def;
 	u32 h_blank;
 	int ret;
@@ -2030,13 +2085,19 @@ static int sc301iot_initialize_controls(struct sc301iot *sc301iot)
 		return ret;
 	handler->lock = &sc301iot->mutex;
 
-	ctrl = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
-				      0, 0, link_freq_menu_items);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sc301iot->link_freq = v4l2_ctrl_new_int_menu(handler, NULL,
+						      V4L2_CID_LINK_FREQ,
+						      ARRAY_SIZE(link_freq_menu_items) - 1,
+						      0, link_freq_menu_items);
+	if (sc301iot->link_freq)
+		sc301iot->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
-	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
-			  0, PIXEL_RATE_WITH_594M_10BIT, 1, PIXEL_RATE_WITH_594M_10BIT);
+	sc301iot->pixel_rate = v4l2_ctrl_new_std(handler, NULL,
+						 V4L2_CID_PIXEL_RATE,
+						 0, SC301IOT_MAX_PIXEL_RATE, 1, 0);
+	ret = sc301iot_update_link_freq_ctrl(sc301iot, mode);
+	if (ret)
+		goto err_free_handler;
 
 	h_blank = mode->hts_def - mode->width;
 	sc301iot->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
