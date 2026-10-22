@@ -2381,12 +2381,24 @@ static int rk_pcie_remove(struct platform_device *pdev)
 	}
 
 	device_init_wakeup(dev, false);
+	/*
+	 * PCI Express Card Electromechanical Specification Revision 3.0
+	 * 2.2.3. Power Down
+	 * 3.3V/12V    _________________________________
+	 *                                              \__________
+	 * PERST#      ______________
+	 *                           \_____________________________
+	 * REFCLK      _________________________
+	 *                                      \__________________
+	 * LINK        ______
+	 *                   \_____________________________________
+	 */
+	gpiod_set_value_cansleep(rk_pcie->rst_gpio, 0);
 	phy_power_off(rk_pcie->phy);
 	phy_exit(rk_pcie->phy);
 	clk_bulk_disable_unprepare(rk_pcie->clk_cnt, rk_pcie->clks);
 	reset_control_assert(rk_pcie->rsts);
 	rk_pcie_disable_power(rk_pcie);
-	gpiod_set_value_cansleep(rk_pcie->rst_gpio, 0);
 
 	return 0;
 }
@@ -2576,6 +2588,7 @@ no_l2:
 	/* make sure assert phy success */
 	usleep_range(200, 300);
 
+	gpiod_set_value_cansleep(rk_pcie->rst_gpio, 0);
 	phy_power_off(rk_pcie->phy);
 	phy_exit(rk_pcie->phy);
 
@@ -2585,7 +2598,6 @@ no_l2:
 
 	rk_pcie->in_suspend = true;
 
-	gpiod_set_value_cansleep(rk_pcie->rst_gpio, 0);
 	ret = rk_pcie_disable_power(rk_pcie);
 
 	return ret;
