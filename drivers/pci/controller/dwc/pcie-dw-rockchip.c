@@ -2115,32 +2115,34 @@ retry_regulator:
 	if (ret)
 		goto release_driver;
 
-	ret = rk_pcie_phy_init(rk_pcie);
-	if (ret) {
-		dev_err(dev, "phy init failed\n");
-		goto disable_vpcie3v3;
-	}
-
 	rk_pcie->rsts = devm_reset_control_array_get_exclusive(dev);
 	if (IS_ERR(rk_pcie->rsts)) {
 		ret = PTR_ERR(rk_pcie->rsts);
 		dev_err(dev, "failed to get reset lines\n");
-		goto disable_phy;
+		goto disable_vpcie3v3;
 	}
 
-	/* Release resets after PHY is working */
+	reset_control_assert(rk_pcie->rsts);
+	udelay(10);
+
+	ret = rk_pcie_clk_init(rk_pcie);
+	if (ret) {
+		dev_err(dev, "clock init failed\n");
+		goto disable_vpcie3v3;
+	}
+
+	ret = rk_pcie_phy_init(rk_pcie);
+	if (ret) {
+		dev_err(dev, "phy init failed\n");
+		goto disable_clk;
+	}
+
 	reset_control_deassert(rk_pcie->rsts);
 
 	ret = phy_calibrate(rk_pcie->phy);
 	if (ret) {
 		dev_err(dev, "phy lock failed\n");
-		goto disable_phy;
-	}
-
-	ret = rk_pcie_clk_init(rk_pcie);
-	if (ret) {
-		dev_err(dev, "clock init failed\n");
-		goto disable_phy;
+		goto disable_clk;
 	}
 
 	/*
@@ -2294,10 +2296,12 @@ remove_irq_domain:
 	if (rk_pcie->irq_domain)
 		irq_domain_remove(rk_pcie->irq_domain);
 disable_clk:
-	clk_bulk_disable_unprepare(rk_pcie->clk_cnt, rk_pcie->clks);
-disable_phy:
-	phy_power_off(rk_pcie->phy);
-	phy_exit(rk_pcie->phy);
+	if (rk_pcie->clks)
+		clk_bulk_disable_unprepare(rk_pcie->clk_cnt, rk_pcie->clks);
+	if (!IS_ERR_OR_NULL(rk_pcie->phy)) {
+		phy_power_off(rk_pcie->phy);
+		phy_exit(rk_pcie->phy);
+	}
 disable_vpcie3v3:
 	rk_pcie_disable_power(rk_pcie);
 release_driver:
