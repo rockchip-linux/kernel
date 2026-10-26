@@ -89,6 +89,19 @@
 #define RKCIF_CMD_SINGLE_BUF_MODE \
 	_IOW('V', BASE_VIDIOC_PRIVATE + 23, int)
 
+/* switch the mipi link to the other sensor behind an external mipi switch;
+ * last_seq returns the buffer sequence of the first frame from the newly
+ * selected sensor
+ */
+struct rkcif_mipi_switch_info {
+	__u32 switch_enable;
+	__u32 last_seq;
+	__u32 reserved[14];
+};
+
+#define RKCIF_CMD_SET_MIPI_SWITCH \
+	_IOWR('V', BASE_VIDIOC_PRIVATE + 24, struct rkcif_mipi_switch_info)
+
 /* cif memory mode
  * 0: raw12/raw10/raw8 8bit memory compact
  * 1: raw12/raw10 16bit memory one pixel
