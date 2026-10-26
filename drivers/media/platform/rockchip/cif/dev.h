@@ -39,6 +39,7 @@
 #define OF_CIF_FASTBOOT_RESERVED_BUFS	"fastboot-reserved-bufs"
 #define OF_CIF_SWITCH_HOST_IDX	"switch-host-idx"
 #define OF_CIF_SWITCH_GPIO_VAL	"switch-gpio-val"
+#define OF_CIF_SENSOR_SWITCH_GPIO_VAL	"sensor-switch-gpio-val"
 
 #define CIF_MONITOR_PARA_NUM	(5)
 
@@ -944,6 +945,24 @@ struct rkcif_switch_info {
 	struct rkcif_device *switch_dev;
 };
 
+/*
+ * struct rkcif_sensor_switch_info - sensor-select mux of one cif device,
+ * independent of the link switch framework. Selects between two sensors
+ * behind one MIPI link (e.g. main long/short focal) and is driven by
+ * userspace through RKCIF_CMD_SET_MIPI_SWITCH, with the mux flipped at a
+ * frame boundary. It works on a standalone lvds node as well as on a node
+ * paired by the link switch framework, and needs no link switch at all.
+ */
+struct rkcif_sensor_switch_info {
+	bool is_use;
+	bool is_need_switch;
+	bool is_sensor_switch;
+	int gpio_val;
+	int last_seq;
+	struct completion rx_completion;
+	struct gpio_desc *gpio_pin;
+};
+
 struct rkcif_flip_pending {
 	bool toisp_enable;
 	bool change_to_online;
@@ -1080,6 +1099,7 @@ struct rkcif_device {
 	u32				pre_buf_addr[MAX_PRE_BUF_NUM];
 	u64				pre_buf_timestamp[MAX_PRE_BUF_NUM];
 	struct rkcif_switch_info	switch_info;
+	struct rkcif_sensor_switch_info	sensor_switch;
 	u32				ch_reset_state;
 	u32				exp_mode;
 };

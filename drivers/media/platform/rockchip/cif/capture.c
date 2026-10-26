@@ -6707,6 +6707,14 @@ void rkcif_do_stop_stream(struct rkcif_stream *stream,
 
 	if (!atomic_read(&dev->pipe.stream_cnt) && dev->is_alloc_buf_user)
 		rkcif_free_buf_by_user_require(dev);
+	if (!atomic_read(&dev->pipe.stream_cnt)) {
+		/* drop an unfinished sensor switch with the stream, keep
+		 * gpio_val/last_seq as the current side of the mux
+		 */
+		dev->sensor_switch.is_need_switch = false;
+		dev->sensor_switch.is_sensor_switch = false;
+		reinit_completion(&dev->sensor_switch.rx_completion);
+	}
 	if (mode == stream->cur_stream_mode)
 		rkcif_detach_sync_mode(dev);
 	stream->cur_stream_mode &= ~mode;
@@ -9933,6 +9941,11 @@ static int rkcif_cmd_set_sensor_flip_end(struct rkcif_stream *stream, int flip_s
 	return 0;
 }
 
+/* timeout of waiting a frame boundary / the first frame of the new sensor,
+ * the ioctl holds the video node lock while waiting, do not wait forever
+ */
+#define RKCIF_MIPI_SWITCH_WAIT_MS	1000
+
 static long rkcif_ioctl_default(struct file *file, void *fh,
 				bool valid_prio, unsigned int cmd, void *arg)
 {
@@ -9947,6 +9960,8 @@ static long rkcif_ioctl_default(struct file *file, void *fh,
 	int reset_src;
 	int ret = 0;
 	int i = 0;
+	int val = 0;
+	struct rkcif_mipi_switch_info *mipi_switch_info = NULL;
 	struct rkmodule_error_info *err_info;
 
 	switch (cmd) {
@@ -10048,6 +10063,61 @@ static long rkcif_ioctl_default(struct file *file, void *fh,
 			dev->is_support_get_exp = true;
 		else
 			dev->is_support_get_exp = false;
+		break;
+	case RKCIF_CMD_SET_MIPI_SWITCH:
+		if (!dev->sensor_switch.is_use) {
+			v4l2_err(&dev->v4l2_dev, "sensor switch not enabled\n");
+			return -EINVAL;
+		}
+		mipi_switch_info = (struct rkcif_mipi_switch_info *)arg;
+		v4l2_info(&dev->v4l2_dev, "mipi sensor switch, enable %d\n",
+			  mipi_switch_info->switch_enable);
+		if (!mipi_switch_info->switch_enable)
+			return -EINVAL;
+
+		/*
+		 * Expected order: FLIP_START (stop capture at FE) then SWITCH.
+		 * If capture is already held off by flip, switch immediately in
+		 * this quiet window — do not wait another FE / s_buf.
+		 */
+		if (dev->is_in_flip) {
+			dev->sensor_switch.is_need_switch = false;
+			dev->sensor_switch.is_sensor_switch = false;
+			dev->sensor_switch.gpio_val = !dev->sensor_switch.gpio_val;
+			gpiod_direction_output_raw(dev->sensor_switch.gpio_pin,
+						   !!dev->sensor_switch.gpio_val);
+			dev->sensor_switch.last_seq = stream->frame_idx;
+			v4l2_info(&dev->v4l2_dev,
+				  "capture already off (in flip), switch now, last_seq %d\n",
+				  dev->sensor_switch.last_seq);
+			val = !dev->sensor_switch.gpio_val;
+			ret = v4l2_subdev_call(dev->terminal_sensor.sd, core, ioctl,
+					       RKCIS_CMD_SET_MIPI_SWITCH, &val);
+			if (ret)
+				v4l2_info(&dev->v4l2_dev,
+					  "set RKCIS_CMD_SET_MIPI_SWITCH failed\n");
+			mipi_switch_info->last_seq = dev->sensor_switch.last_seq;
+			break;
+		}
+
+		dev->sensor_switch.is_need_switch = true;
+		v4l2_info(&dev->v4l2_dev, "wait for rx complete\n");
+		if (!wait_for_completion_timeout(&dev->sensor_switch.rx_completion,
+					msecs_to_jiffies(RKCIF_MIPI_SWITCH_WAIT_MS))) {
+			dev->sensor_switch.is_need_switch = false;
+			reinit_completion(&dev->sensor_switch.rx_completion);
+			v4l2_err(&dev->v4l2_dev,
+				 "wait frame boundary timeout, abort mipi switch\n");
+			return -ETIMEDOUT;
+		}
+		val = !dev->sensor_switch.gpio_val;
+		ret = v4l2_subdev_call(dev->terminal_sensor.sd, core, ioctl,
+				       RKCIS_CMD_SET_MIPI_SWITCH, &val);
+		if (ret)
+			v4l2_info(&dev->v4l2_dev, "set RKCIS_CMD_SET_MIPI_SWITCH failed\n");
+		mipi_switch_info->last_seq = dev->sensor_switch.last_seq;
+		reinit_completion(&dev->sensor_switch.rx_completion);
+		v4l2_info(&dev->v4l2_dev, "reinit complete\n");
 		break;
 	case RKMODULE_GET_ERROR_INFO:
 		err_info = (struct rkmodule_error_info *)arg;
@@ -15178,6 +15248,7 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 	int tmp_csi_host_idx = 0;
 	struct rkcif_stream *last_stream = NULL;
 	struct rkcif_stream *buf_stream = NULL;
+	struct rkcif_device *sensor_sw_dev;
 
 	if (!cif_dev->active_sensor)
 		return;
@@ -15281,6 +15352,27 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 
 			rkcif_switch_fe_select_stream(cif_dev, mipi_id,
 						      &stream, &buf_stream);
+
+			/*
+			 * The FE always responds to the real lvds device, so
+			 * resolve the actually-effective device of the
+			 * multiplexed pair first, then evaluate the sensor
+			 * switch at the effective device's frame boundary.
+			 */
+			sensor_sw_dev = stream->cifdev;
+			if (sensor_sw_dev->sensor_switch.is_need_switch) {
+				/* flip the sensor-select mux at the frame boundary */
+				sensor_sw_dev->sensor_switch.gpio_val =
+					!sensor_sw_dev->sensor_switch.gpio_val;
+				gpiod_direction_output_raw(sensor_sw_dev->sensor_switch.gpio_pin,
+							   !!sensor_sw_dev->sensor_switch.gpio_val);
+				sensor_sw_dev->sensor_switch.is_need_switch = false;
+				sensor_sw_dev->sensor_switch.is_sensor_switch = true;
+				dev_info(sensor_sw_dev->dev, "rx complete\n");
+				complete(&sensor_sw_dev->sensor_switch.rx_completion);
+			}
+			if (sensor_sw_dev->sensor_switch.is_sensor_switch)
+				sensor_sw_dev->sensor_switch.last_seq = stream->frame_idx;
 
 			if (!cif_dev->sditf[0] ||
 			    cif_dev->sditf[0]->mode.rdbk_mode >= RKISP_VICAP_RDBK_AIQ)

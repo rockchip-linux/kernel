@@ -175,6 +175,51 @@ static ssize_t rkcif_store_dummybuf_mode(struct device *dev,
 static DEVICE_ATTR(is_use_dummybuf, 0600,
 		      rkcif_show_dummybuf_mode, rkcif_store_dummybuf_mode);
 
+static ssize_t rkcif_show_mipi_switch_status(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct rkcif_device *cif_dev = (struct rkcif_device *)dev_get_drvdata(dev);
+	int ret;
+
+	ret = snprintf(buf, PAGE_SIZE,
+		       "sensor_switch: use %d, val: %d, need_switch: %d\n",
+		       cif_dev->sensor_switch.is_use,
+		       cif_dev->sensor_switch.gpio_val,
+		       cif_dev->sensor_switch.is_need_switch);
+	return ret;
+}
+
+static ssize_t rkcif_store_mipi_switch_status(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t len)
+{
+	struct rkcif_device *cif_dev = (struct rkcif_device *)dev_get_drvdata(dev);
+	int val = 0;
+	int ret = 0;
+
+	if (!cif_dev->sensor_switch.is_use) {
+		dev_info(cif_dev->dev, "sensor switch not enabled\n");
+		return 0;
+	}
+	ret = kstrtoint(buf, 0, &val);
+	if (!ret) {
+		cif_dev->sensor_switch.is_need_switch = true;
+		dev_info(cif_dev->dev, "manual switch mipi\n");
+		/* notify the sensor driver to switch its dev */
+		ret = v4l2_subdev_call(cif_dev->terminal_sensor.sd, core, ioctl,
+					RKCIS_CMD_SET_MIPI_SWITCH, &val);
+		if (ret)
+			dev_info(cif_dev->dev, "set RKCIS_CMD_SET_MIPI_SWITCH failed\n");
+	} else {
+		dev_err(cif_dev->dev, "set mipi switch failed\n");
+	}
+	return len;
+}
+
+static DEVICE_ATTR(is_need_switch, 0600,
+		   rkcif_show_mipi_switch_status, rkcif_store_mipi_switch_status);
+
 /* show the memory mode of each stream in stream index order,
  * 1 for high align, 0 for low align
  */
@@ -998,6 +1043,7 @@ static struct attribute *dev_attrs[] = {
 	&dev_attr_compact_test.attr,
 	&dev_attr_wait_line.attr,
 	&dev_attr_is_use_dummybuf.attr,
+	&dev_attr_is_need_switch.attr,
 	&dev_attr_is_high_align.attr,
 	&dev_attr_scale_ch0_blc.attr,
 	&dev_attr_scale_ch1_blc.attr,
@@ -3073,6 +3119,45 @@ static void rkcif_parse_switch_info(struct rkcif_device *cif_dev)
 	}
 }
 
+static void rkcif_parse_sensor_switch(struct rkcif_device *cif_dev)
+{
+	int ret = 0;
+	struct device_node *node = cif_dev->dev->of_node;
+	bool is_thunderboot = IS_ENABLED(CONFIG_VIDEO_ROCKCHIP_THUNDER_BOOT_ISP);
+
+	memset(&cif_dev->sensor_switch, 0, sizeof(cif_dev->sensor_switch));
+	/* sensor-select mux (e.g. main long/short focal), independent of the
+	 * link switch framework: works on a standalone lvds node as well as
+	 * on a node paired through switch-host-idx
+	 */
+	cif_dev->sensor_switch.gpio_pin =
+		devm_gpiod_get_optional(cif_dev->dev, "sensor-switch",
+			is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
+	if (IS_ERR(cif_dev->sensor_switch.gpio_pin)) {
+		dev_err(cif_dev->dev, "get sensor switch gpio failed\n");
+		cif_dev->sensor_switch.gpio_pin = NULL;
+		return;
+	}
+	if (!cif_dev->sensor_switch.gpio_pin)
+		return;
+
+	cif_dev->sensor_switch.is_use = true;
+	ret = of_property_read_u32(node,
+				   OF_CIF_SENSOR_SWITCH_GPIO_VAL,
+				   &cif_dev->sensor_switch.gpio_val);
+	dev_info(cif_dev->dev, "sensor switch gpio val %d\n",
+		 cif_dev->sensor_switch.gpio_val);
+	/*
+	 * align the real level with the software side value, otherwise the
+	 * first flip would keep the level unchanged and swap the meaning of
+	 * the two sides; thunderboot keeps the loader state instead (ASIS)
+	 */
+	if (!is_thunderboot)
+		gpiod_direction_output_raw(cif_dev->sensor_switch.gpio_pin,
+					   !!cif_dev->sensor_switch.gpio_val);
+	init_completion(&cif_dev->sensor_switch.rx_completion);
+}
+
 static void rkcif_parse_dts(struct rkcif_device *cif_dev)
 {
 	int ret = 0;
@@ -3095,6 +3180,7 @@ static void rkcif_parse_dts(struct rkcif_device *cif_dev)
 	else
 		cif_dev->is_camera_over_bridge = false;
 	rkcif_parse_switch_info(cif_dev);
+	rkcif_parse_sensor_switch(cif_dev);
 	if (device_property_read_bool(cif_dev->dev, "no-detect-group-sync"))
 		cif_dev->is_detect_group_sync = false;
 	else
