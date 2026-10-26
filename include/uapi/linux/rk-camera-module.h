@@ -295,6 +295,12 @@
 #define RKMODULE_GET_EXP_OFFSET	\
 	_IOR('x', 13, struct rkmodule_exp_offset)
 
+/* tell the sensor driver to switch its active mipi output dev
+ * (arg: int, 0/1 selects which sensor behind the external switch)
+ */
+#define RKCIS_CMD_SET_MIPI_SWITCH  \
+	_IOW('x', 14, __u32)
+
 #define RKMODULE_REG_LIST_MAX (16)
 struct rkmodule_reg_struct {
 	__u32 reg_addr;
