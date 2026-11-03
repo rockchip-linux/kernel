@@ -22,6 +22,7 @@ spinand-$(CONFIG_MTD_SPI_NAND_MACRONIX)		+= macronix.o
 spinand-$(CONFIG_MTD_SPI_NAND_MICRON)		+= micron.o
 spinand-$(CONFIG_MTD_SPI_NAND_MK)		+= mk.o
 spinand-$(CONFIG_MTD_SPI_NAND_PARAGON)		+= paragon.o
+spinand-$(CONFIG_MTD_SPI_NAND_PUYA)		+= puya.o
 spinand-$(CONFIG_MTD_SPI_NAND_SILICONGO)	+= silicongo.o
 spinand-$(CONFIG_MTD_SPI_NAND_SKYHIGH)		+= skyhigh.o
 spinand-$(CONFIG_MTD_SPI_NAND_TITAN)		+= titan.o
