@@ -2334,22 +2334,23 @@ static int rk_pcie_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct rk_pcie *rk_pcie = dev_get_drvdata(dev);
-	unsigned long timeout = msecs_to_jiffies(10000), start = jiffies;
+	unsigned long timeout = msecs_to_jiffies(10000), deadline;
 
 	if (IS_ENABLED(CONFIG_PCIE_RK_THREADED_INIT)) {
 		/* rk_pcie_really_probe hasn't been called yet, trying to get drvdata */
-		while (!rk_pcie && time_before(start, start + timeout)) {
+		deadline = jiffies + timeout;
+		while (!rk_pcie && time_before(jiffies, deadline)) {
 			set_current_state(TASK_INTERRUPTIBLE);
 			schedule_timeout(msecs_to_jiffies(200));
 			rk_pcie = dev_get_drvdata(dev);
 		}
 
 		/* check again to see if probe path fails or hasn't been finished */
-		start = jiffies;
-		while ((rk_pcie && !rk_pcie->finish_probe) && time_before(start, start + timeout)) {
+		deadline = jiffies + timeout;
+		while ((rk_pcie && !rk_pcie->finish_probe) && time_before(jiffies, deadline)) {
 			set_current_state(TASK_INTERRUPTIBLE);
 			schedule_timeout(msecs_to_jiffies(200));
-		};
+		}
 
 		/*
 		 * Timeout should not happen as it's longer than regular probe actually.
