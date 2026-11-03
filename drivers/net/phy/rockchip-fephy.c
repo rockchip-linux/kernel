@@ -91,6 +91,8 @@ struct rockchip_fephy_priv {
 	int current_group;
 	struct regmap *regs;
 	bool idle;
+	/* Runtime control for the V1 low-power delayed-work state machine. */
+	bool low_power_enable;
 	bool wol_irq_enabled;
 	enum rockchip_fephy_variant variant;
 	/* Set while suspending: blocks (re-)arming of service_task so the
@@ -99,7 +101,7 @@ struct rockchip_fephy_priv {
 	 * link_change_notify() during the late suspend stages.
 	 */
 	bool suspending;
-	/* Protects phydev, group regs and idle state vs irq/work/notify */
+	/* Protects phydev, group regs and low-power state vs irq/work/notify */
 	struct mutex lock;
 	struct delayed_work service_task;
 	enum rockchip_fephy_version version;
@@ -288,6 +290,9 @@ static int rockchip_fephy_fix_offset_v1(struct phy_device *phydev)
 	return regmap_write(priv->regs, 0xA0, 0xFFFF0008);
 }
 
+static void rockchip_fephy_queue_service_task(struct rockchip_fephy_priv *priv,
+					      unsigned long delay);
+
 static int rockchip_fephy_enable_low_power_state(struct phy_device *phydev, bool enable)
 {
 	struct rockchip_fephy_priv *priv = phydev->priv;
@@ -314,8 +319,11 @@ static int rockchip_fephy_config_init(struct phy_device *phydev)
 	u32 val, sel;
 	int ret;
 
-	/* spare<11> = 0 */
+	if (!priv || !priv->phydev)
+		return -ENODEV;
+
 	if (priv->variant == FEPHY_VARIANT_1) {
+		/* spare<11> = 0 */
 		if (rockchip_fephy_group_read(phydev, GROUP_AFE, 0x1b, &sel))
 			phydev_warn(phydev, "read AFE 0x1b failed\n");
 		else if (rockchip_fephy_group_write(phydev, GROUP_AFE, 0x1b,
@@ -376,18 +384,45 @@ static int rockchip_fephy_config_init(struct phy_device *phydev)
 		cancel_delayed_work_sync(&priv->service_task);
 
 		mutex_lock(&priv->lock);
-		/* Enable low-power mode at init for V1 */
-		ret = rockchip_fephy_enable_low_power_state(phydev, true);
+		/* config_init() runs on the attach path and at the head of
+		 * mdio_bus_phy_resume(), which may fail before .resume() is
+		 * called. Never let a failed resume leave this flag set
+		 * forever, or the switch and the polling stay dead while
+		 * nothing would ever clear it (the next resume would take
+		 * the no_resume branch). But config_init() is also reached
+		 * from phy_attach_direct(), the BMCR reset ioctl and
+		 * phy_abort_cable_test(); if one of those runs during the
+		 * suspend transition (suspended_by_mdio_bus == 1), clearing
+		 * the flag here would re-arm the polling against a possibly
+		 * gated GRF. Only clear it once the PHY is no longer
+		 * MDIO-bus suspended (mdio_bus_phy_resume() clears the
+		 * field before phy_init_hw()).
+		 */
+		if (!phydev->suspended_by_mdio_bus)
+			priv->suspending = false;
+		/* Keep the hardware state in sync with the runtime switch. */
+		ret = rockchip_fephy_enable_low_power_state(phydev,
+							    priv->low_power_enable);
 		if (!ret)
 			ret = rockchip_fephy_fix_offset_v1(phydev);
 		if (ret) {
-			/* Roll back so the PHY is not left in low-power mode */
-			rockchip_fephy_enable_low_power_state(phydev, false);
-		} else if (!priv->suspending) {
-			/* Only start the low-power polling once the PHY is
-			 * fully configured, and never while suspending.
+			/* Roll back so the PHY is not left in low-power
+			 * mode. Only needed when the switch asked for it;
+			 * with the switch off the first write already left
+			 * the PHY in normal-power state.
 			 */
-			schedule_delayed_work(&priv->service_task, msecs_to_jiffies(2000));
+			if (priv->low_power_enable)
+				rockchip_fephy_enable_low_power_state(phydev, false);
+		} else if (priv->low_power_enable && !priv->suspending &&
+			   !delayed_work_pending(&priv->service_task)) {
+			/* Only start the low-power polling once the PHY is
+			 * fully configured, and never while suspending. If
+			 * a store re-armed the work between the cancel above
+			 * and this lock, keep its immediate kick instead of
+			 * pushing it out to this slower delay.
+			 */
+			rockchip_fephy_queue_service_task(priv,
+							  msecs_to_jiffies(2000));
 		}
 		mutex_unlock(&priv->lock);
 		return ret;
@@ -408,6 +443,9 @@ static void rockchip_fephy_link_change_notify(struct phy_device *phydev)
 	u32 gain;
 	int ret;
 
+	if (!priv)
+		return;
+
 	mutex_lock(&priv->lock);
 	/* Consistent with the irq/service paths: bail out if detaching */
 	if (!priv->phydev) {
@@ -423,7 +461,7 @@ static void rockchip_fephy_link_change_notify(struct phy_device *phydev)
 		 */
 		priv->old_link = 0;
 		kick_service_task = priv->version == RK_FEPHY_VERSION1 &&
-				    !priv->suspending;
+				    priv->low_power_enable && !priv->suspending;
 
 		/* Link is down: restore the default off-energy level0
 		 * threshold, in case the gain check below had switched
@@ -436,14 +474,19 @@ static void rockchip_fephy_link_change_notify(struct phy_device *phydev)
 	} else if (!priv->old_link && phydev->link) {
 		priv->old_link = 1;
 		kick_service_task = priv->version == RK_FEPHY_VERSION1 &&
-				    !priv->suspending;
+				    priv->low_power_enable && !priv->suspending;
 	}
 
 	if (priv->old_link != 1 || !phydev->link) {
-		/* Low-power state transitions are owned by service_task;
-		 * kick it instead of touching the registers here. Use
-		 * mod_delayed_work() so an already pending long delay is
-		 * re-armed to fire immediately.
+		/* The link edges above are maintained synchronously here
+		 * (threshold restore / gain compensation) and do not rely
+		 * on service_task: low_power_enable only controls whether
+		 * the polling below is (re-)armed. A failed register
+		 * access here is retried on the next link edge.
+		 * Low-power state transitions are owned by service_task;
+		 * kick it instead of touching the registers here. The
+		 * mod_delayed_work() inside also pulls a pending long
+		 * polling delay forward to fire immediately.
 		 */
 		goto out;
 	}
@@ -459,12 +502,12 @@ static void rockchip_fephy_link_change_notify(struct phy_device *phydev)
 	}
 
 out:
-	mutex_unlock(&priv->lock);
 	/* Common tail: kick the polling even when a register access
 	 * failed, so the low-power state machine is always re-armed.
 	 */
 	if (kick_service_task)
-		mod_delayed_work(system_wq, &priv->service_task, 0);
+		rockchip_fephy_queue_service_task(priv, 0);
+	mutex_unlock(&priv->lock);
 }
 
 static int rockchip_fephy_wol_enable(struct phy_device *phydev)
@@ -552,13 +595,35 @@ static irqreturn_t rockchip_fephy_wol_irq_handler(int irq, void *dev_id)
  * cancel it synchronously from phylib contexts, and any such
  * dependency would deadlock those cancellations.
  */
+/* Queue the service task. Must be called with priv->lock held: this
+ * keeps the kick decision and its delivery in one critical section,
+ * which is what makes the teardown in rockchip_fephy_remove() airtight
+ * (kernfs drains whole show/store callbacks, including the queueing
+ * done inside them -- no kick can land after the group is gone).
+ *
+ * mod_delayed_work() is safe to call here even with priv->lock held:
+ * it never waits for an in-flight service_task. While a work is
+ * running its PENDING bit is already clear (cleared by
+ * process_one_work() before the function is invoked), so
+ * try_to_grab_pending() succeeds immediately and __queue_work()
+ * simply queues a non-reentrant follow-up; only a tiny
+ * "timer fired but not yet queued" window can yield -EAGAIN, which is
+ * unrelated to priv->lock. A kick therefore always takes effect
+ * immediately, even if a long (2000ms) polling delay is pending.
+ */
+static void rockchip_fephy_queue_service_task(struct rockchip_fephy_priv *priv,
+					      unsigned long delay)
+{
+	mod_delayed_work(system_wq, &priv->service_task, delay);
+}
+
 static void rockchip_fephy_service_task(struct work_struct *work)
 {
 	struct rockchip_fephy_priv *priv = container_of(work, struct rockchip_fephy_priv,
 							service_task.work);
 
 	mutex_lock(&priv->lock);
-	if (!priv->phydev || !priv->phydev->attached_dev) {
+	if (!priv->phydev) {
 		mutex_unlock(&priv->lock);
 		return;
 	}
@@ -566,6 +631,23 @@ static void rockchip_fephy_service_task(struct work_struct *work)
 		/* System is suspending: stop the polling here and let
 		 * resume() re-arm it once the PHY is back up.
 		 */
+		mutex_unlock(&priv->lock);
+		return;
+	}
+	if (!priv->phydev->attached_dev) {
+		/* Detached: stop all hardware access, including the
+		 * normal-power write below.
+		 */
+		mutex_unlock(&priv->lock);
+		return;
+	}
+	if (!priv->low_power_enable) {
+		/* A disable also leaves the PHY in its normal-power state.
+		 * A failure is logged by enable_low_power_state() and not
+		 * retried: the polling must not keep poking a regmap that
+		 * may be persistently broken.
+		 */
+		rockchip_fephy_enable_low_power_state(priv->phydev, false);
 		mutex_unlock(&priv->lock);
 		return;
 	}
@@ -582,13 +664,94 @@ static void rockchip_fephy_service_task(struct work_struct *work)
 			rockchip_fephy_enable_low_power_state(priv->phydev, false);
 			delay_time = 300;
 		}
-		schedule_delayed_work(&priv->service_task, msecs_to_jiffies(delay_time));
+		rockchip_fephy_queue_service_task(priv,
+						  msecs_to_jiffies(delay_time));
 	} else {
 		/* Disable low-power mode when the network cable is plugged */
 		rockchip_fephy_enable_low_power_state(priv->phydev, false);
 	}
 	mutex_unlock(&priv->lock);
 }
+
+static ssize_t low_power_enable_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct phy_device *phydev = to_phy_device(dev);
+	struct rockchip_fephy_priv *priv = phydev->priv;
+	bool enabled;
+
+	if (!priv)
+		return -ENODEV;
+
+	/* Readable by everyone on purpose (0644): the switch state is not
+	 * sensitive, only changing it needs CAP_NET_ADMIN.
+	 */
+	mutex_lock(&priv->lock);
+	if (!priv->phydev) {
+		mutex_unlock(&priv->lock);
+		return -ENODEV;
+	}
+	enabled = priv->low_power_enable;
+	mutex_unlock(&priv->lock);
+
+	return sysfs_emit(buf, "%d\n", enabled);
+}
+
+static ssize_t low_power_enable_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct phy_device *phydev = to_phy_device(dev);
+	struct rockchip_fephy_priv *priv = phydev->priv;
+	bool enabled;
+	int ret;
+
+	if (!priv)
+		return -ENODEV;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+
+	mutex_lock(&priv->lock);
+	if (!priv->phydev) {
+		mutex_unlock(&priv->lock);
+		return -ENODEV;
+	}
+
+	priv->low_power_enable = enabled;
+	/* Keep the software state in sync with the hardware: the toggle
+	 * itself applies the requested power state, so the first
+	 * service_task run must not think the PHY is already idling.
+	 */
+	if (enabled)
+		priv->idle = false;
+	/* Re-evaluate immediately: mod_delayed_work() also pulls a
+	 * pending 2000 ms polling delay forward, so a new setting takes
+	 * effect right away. When disabled, the worker leaves
+	 * low-power mode and returns without re-arming itself.
+	 */
+	if (!priv->suspending)
+		rockchip_fephy_queue_service_task(priv, 0);
+	mutex_unlock(&priv->lock);
+
+	return count;
+}
+
+static struct device_attribute dev_attr_low_power_enable =
+	__ATTR(low_power_enable, 0644, low_power_enable_show,
+	       low_power_enable_store);
+
+static struct attribute *rockchip_fephy_low_power_attrs[] = {
+	&dev_attr_low_power_enable.attr,
+	NULL,
+};
+
+static const struct attribute_group rockchip_fephy_low_power_group = {
+	.attrs = rockchip_fephy_low_power_attrs,
+};
 
 #ifdef CONFIG_DEBUG_KERNEL
 static int rockchip_fephy_group_reg_max(int group)
@@ -675,6 +838,8 @@ phy_param_show(struct device *dev, struct device_attribute *attr, char *buf)
 	ssize_t offset = 0;
 	int group, ret;
 
+	if (!priv)
+		return -ENODEV;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
 
@@ -712,6 +877,8 @@ static ssize_t phy_param_store(struct device *dev, struct device_attribute *attr
 	int i = 0, reg_max, ret = 0;
 	char cmd;
 
+	if (!priv)
+		return -ENODEV;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
 
@@ -846,15 +1013,26 @@ static ssize_t phy_param_store(struct device *dev, struct device_attribute *attr
 		/* Re-sync the driver state with the just-reset PHY: the
 		 * reset dropped the link and possibly the low-power
 		 * effect, while priv->idle and priv->old_link still
-		 * describe the pre-reset PHY. config_init() left the PHY
-		 * in low-power idle for V1; force a re-evaluation now so
-		 * V1 cannot sit in a stale low-power state.
+		 * describe the pre-reset PHY. config_init() re-applied
+		 * the low-power state according to low_power_enable;
+		 * force a re-evaluation now so V1 cannot sit in a
+		 * stale low-power state.
 		 */
 		mutex_lock(&priv->lock);
+		if (!priv->phydev) {
+			/* .remove() ran concurrently with the reset above:
+			 * priv is about to be released by devm, do not
+			 * touch it (let alone kick its worker) any further.
+			 */
+			mutex_unlock(&priv->lock);
+			ret = -ENODEV;
+			goto end;
+		}
 		priv->idle = false;
 		priv->old_link = phydev->link;
-		if (priv->version == RK_FEPHY_VERSION1 && !priv->suspending)
-			mod_delayed_work(system_wq, &priv->service_task, 0);
+		if (priv->version == RK_FEPHY_VERSION1 &&
+		    priv->low_power_enable && !priv->suspending)
+			rockchip_fephy_queue_service_task(priv, 0);
 		mutex_unlock(&priv->lock);
 	}
 
@@ -881,6 +1059,7 @@ static const struct attribute_group rockchip_fephy_phy_param_group = {
 static int rockchip_fephy_probe(struct phy_device *phydev)
 {
 	struct rockchip_fephy_priv *priv;
+	bool low_power_group_added = false;
 	u32 variant;
 	int ret, val;
 
@@ -913,6 +1092,10 @@ static int rockchip_fephy_probe(struct phy_device *phydev)
 	}
 
 	priv->phydev = phydev;
+	/* phydev->priv is only published further below, right before the
+	 * sysfs groups are added: earlier failure paths return without
+	 * clearing it and must never dereference or expose priv.
+	 */
 
 	mutex_init(&priv->lock);
 
@@ -980,6 +1163,22 @@ static int rockchip_fephy_probe(struct phy_device *phydev)
 		priv->version = RK_FEPHY_VERSION0;
 	}
 
+	priv->low_power_enable = true;
+
+	/* Sysfs callbacks need phydev->priv as soon as their group is visible.
+	 * Clear it again on every failure path because a failed probe never
+	 * reaches .remove() and devm will release priv.
+	 */
+	phydev->priv = priv;
+
+	if (priv->version == RK_FEPHY_VERSION1) {
+		ret = device_add_group(&phydev->mdio.dev,
+				       &rockchip_fephy_low_power_group);
+		if (ret)
+			goto err_clear_priv;
+		low_power_group_added = true;
+	}
+
 #ifdef CONFIG_DEBUG_KERNEL
 	/* Not devm: the group must be removable in .remove() *before*
 	 * mutex_destroy(), otherwise userspace can still reach
@@ -987,31 +1186,54 @@ static int rockchip_fephy_probe(struct phy_device *phydev)
 	 */
 	ret = device_add_group(&phydev->mdio.dev, &rockchip_fephy_phy_param_group);
 	if (ret)
-		return ret;
+		/* The low-power group tear-down is shared with
+		 * err_clear_priv below.
+		 */
+		goto err_clear_priv;
 #endif
 
-	/* Publish priv only once probe cannot fail anymore: a failed
-	 * probe never reaches .remove(), so an earlier assignment would
-	 * leave phydev->priv dangling at the devm_kzalloc'ed memory
-	 * after the failure path releases it. No driver callback can
-	 * run before probe succeeds either, so nothing can observe the
-	 * mutex/work before they are initialized above.
-	 */
-	phydev->priv = priv;
-
 	return 0;
+
+err_clear_priv:
+	if (priv->version == RK_FEPHY_VERSION1) {
+		/* Take the sysfs group down first: kernfs drains in-flight
+		 * show/store callbacks before returning, so neither
+		 * interface can start a new re-arm afterwards. Then block
+		 * re-arming before the synchronous cancel: a store racing
+		 * the teardown could otherwise re-queue the work after
+		 * cancel_delayed_work_sync() returned, and the work would
+		 * then run on priv freed by devm when probe fails.
+		 */
+		if (low_power_group_added)
+			device_remove_group(&phydev->mdio.dev,
+					    &rockchip_fephy_low_power_group);
+		mutex_lock(&priv->lock);
+		priv->low_power_enable = false;
+		priv->suspending = true;
+		priv->phydev = NULL;
+		mutex_unlock(&priv->lock);
+		cancel_delayed_work_sync(&priv->service_task);
+	}
+	phydev->priv = NULL;
+	return ret;
 }
 
 static void rockchip_fephy_remove(struct phy_device *phydev)
 {
 	struct rockchip_fephy_priv *priv = phydev->priv;
 
-#ifdef CONFIG_DEBUG_KERNEL
-	/* Take the sysfs group down first: kernfs drains in-flight
-	 * show/store callbacks before returning, so phy_param cannot
+	if (!priv)
+		return;
+
+	/* Take the sysfs groups down first: kernfs drains in-flight
+	 * show/store callbacks before returning, so neither interface can
 	 * race with the teardown below (priv, its mutex and phydev->drv
 	 * all stay valid until this returns).
 	 */
+	if (priv->version == RK_FEPHY_VERSION1)
+		device_remove_group(&phydev->mdio.dev,
+				    &rockchip_fephy_low_power_group);
+#ifdef CONFIG_DEBUG_KERNEL
 	device_remove_group(&phydev->mdio.dev, &rockchip_fephy_phy_param_group);
 #endif
 
@@ -1020,7 +1242,19 @@ static void rockchip_fephy_remove(struct phy_device *phydev)
 		 * mutex_destroy() below would touch a destroyed lock.
 		 * Deadlock-free for the same reasons as the cancel in
 		 * config_init().
+		 *
+		 * This is airtight because every kick is delivered by
+		 * rockchip_fephy_queue_service_task() *inside* priv->lock
+		 * from within a sysfs callback: the group removal above
+		 * drains whole callbacks (queueing included), so once it
+		 * returns no future re-arm can happen. Disarm the state
+		 * under the lock, then wait for any already-queued work.
 		 */
+		mutex_lock(&priv->lock);
+		priv->low_power_enable = false;
+		priv->suspending = true;
+		priv->phydev = NULL;
+		mutex_unlock(&priv->lock);
 		cancel_delayed_work_sync(&priv->service_task);
 	}
 
@@ -1030,8 +1264,14 @@ static void rockchip_fephy_remove(struct phy_device *phydev)
 		priv->wol_irq_enabled = false;
 	}
 
+	/* Drop the back-pointer: priv is devm-owned and freed right after
+	 * .remove() returns, so a stale phydev->priv would survive a later
+	 * re-probe that fails before publishing its own priv. The worker is
+	 * already cancelled above, so nobody reads priv through phydev.
+	 */
 	mutex_lock(&priv->lock);
 	priv->phydev = NULL;
+	phydev->priv = NULL;
 	mutex_unlock(&priv->lock);
 
 	mutex_destroy(&priv->lock);
@@ -1107,16 +1347,6 @@ static int rockchip_fephy_resume(struct phy_device *phydev)
 	struct rockchip_fephy_priv *priv = phydev->priv;
 	int ret;
 
-	if (priv->version == RK_FEPHY_VERSION1) {
-		/* Lift the suspend block first: config_init() ran before
-		 * this callback via phy_init_hw() and may have skipped
-		 * arming the polling because of it.
-		 */
-		mutex_lock(&priv->lock);
-		priv->suspending = false;
-		mutex_unlock(&priv->lock);
-	}
-
 	/* Only touch the irq if suspend() enabled it, so the counts stay
 	 * balanced. If disabling WOL on the PHY fails, keep the irq
 	 * unmasked: the PHY may still raise it, and masking it here would
@@ -1145,21 +1375,59 @@ static int rockchip_fephy_resume(struct phy_device *phydev)
 
 	ret = genphy_resume(phydev);
 	if (ret) {
-		/* Edge case: priv->suspending was already lifted above and
-		 * config_init() ran under it via phy_init_hw(), so the
-		 * low-power polling stays stopped for this cycle and no
-		 * later config_init() will re-arm it either. Accept the
-		 * gap: the next suspend/resume cycle re-arms the polling.
+		/* config_init() ran under the suspend block via
+		 * phy_init_hw(), so the low-power polling is currently
+		 * stopped. Lift the block anyway (later stores and PM
+		 * cycles must keep working) and schedule one retry so the
+		 * switch-on case cannot leave the polling permanently
+		 * disarmed.
 		 */
+		if (priv->version == RK_FEPHY_VERSION1) {
+			mutex_lock(&priv->lock);
+			priv->suspending = false;
+			if (priv->low_power_enable)
+				rockchip_fephy_queue_service_task(priv,
+								  msecs_to_jiffies(2000));
+			else
+				/* The switch was turned off during suspend:
+				 * config_init() may still have applied the
+				 * old (enabled) value, and nobody else would
+				 * fix it up on this failure path.
+				 */
+				rockchip_fephy_enable_low_power_state(phydev,
+								      false);
+			mutex_unlock(&priv->lock);
+		}
 		return ret;
 	}
 
-	/* Restart the low-power polling only when there is no link yet;
-	 * with the cable plugged, service_task disables low-power mode
-	 * once and must not re-enter the idle polling cycle.
-	 */
-	if (priv->version == RK_FEPHY_VERSION1 && !phydev->link)
-		schedule_delayed_work(&priv->service_task, msecs_to_jiffies(2000));
+	if (priv->version == RK_FEPHY_VERSION1) {
+		/* Lift the suspend block only after the PHY is known to
+		 * be back up: config_init() ran before this callback via
+		 * phy_init_hw() and may have skipped arming the polling
+		 * because of it. Reconcile the low-power state in the
+		 * same critical section: a disable/enable pair arriving
+		 * during suspend skips the re-evaluation in
+		 * low_power_enable_store(). Use the fixed 2000ms delay:
+		 * phydev->link still holds the pre-resume value here (the
+		 * state machine has not renegotiated yet), so an
+		 * immediate kick based on it could race a just-dropped
+		 * link.
+		 */
+		mutex_lock(&priv->lock);
+		priv->suspending = false;
+		if (priv->low_power_enable)
+			rockchip_fephy_queue_service_task(priv,
+							  msecs_to_jiffies(2000));
+		else
+			/* The switch was turned off during suspend: the
+			 * store skipped its kick, so reconcile the hardware
+			 * here or the PHY would stay in low-power mode with
+			 * no polling left to fix it.
+			 */
+			rockchip_fephy_enable_low_power_state(phydev, false);
+		mutex_unlock(&priv->lock);
+	}
 
 	return 0;
 }
