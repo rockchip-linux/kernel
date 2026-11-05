@@ -64,7 +64,7 @@ static struct v4l2_subdev *get_remote_sensor(struct v4l2_subdev *sd)
 		return NULL;
 	}
 
-	sensor_me = media_entity_remote_pad(local)->entity;
+	sensor_me = remote->entity;
 	return media_entity_to_v4l2_subdev(sensor_me);
 }
 
