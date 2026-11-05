@@ -726,7 +726,12 @@ static struct v4l2_subdev *get_remote_sensor(struct v4l2_subdev *sd)
 		return NULL;
 	}
 
-	sensor_me = media_entity_remote_pad(local)->entity;
+	/*
+	 * Reuse the already-checked remote pad instead of calling
+	 * media_entity_remote_pad() again: the link can be torn down
+	 * between the two lookups.
+	 */
+	sensor_me = remote->entity;
 	return media_entity_to_v4l2_subdev(sensor_me);
 }
 
