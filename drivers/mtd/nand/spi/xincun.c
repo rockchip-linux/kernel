@@ -157,7 +157,7 @@ static const struct spinand_info xincun_6c_spinand_table[] = {
 					      &write_cache_variants,
 					      &update_cache_variants),
 		     SPINAND_HAS_QE_BIT,
-		     SPINAND_ECCINFO(&xcsp2aapk_ooblayout, NULL)),
+		     SPINAND_ECCINFO(&xcsp2aapk_ooblayout, xcsp2aapk_ecc_get_status)),
 };
 
 static const struct spinand_manufacturer_ops xincun_spinand_manuf_ops = {
