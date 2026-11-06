@@ -292,6 +292,9 @@
 #define RKCIS_CMD_SET_DELAY_STREAM  \
 	_IOW('x', 12, __u32)
 
+#define RKMODULE_GET_EXP_OFFSET	\
+	_IOR('x', 13, struct rkmodule_exp_offset)
+
 #define RKMODULE_REG_LIST_MAX (16)
 struct rkmodule_reg_struct {
 	__u32 reg_addr;
@@ -795,6 +798,14 @@ struct rkmodule_dcg_ratio {
 	__u32 integer;
 	__u32 decimal;
 	__u32 div_coeff;
+};
+
+/* Exposure offset (float) = integer + decimal / div_coeff */
+struct rkmodule_exp_offset {
+	__u32 exp_cnt;
+	__u32 integer[8];
+	__u32 decimal[8];
+	__u32 div_coeff[8];
 };
 
 struct rkmodule_channel_info {
