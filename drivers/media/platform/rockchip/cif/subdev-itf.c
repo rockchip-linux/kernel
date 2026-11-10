@@ -824,12 +824,10 @@ static int sditf_channel_enable_rv1103b(struct sditf_priv *priv, int user)
 	rkcif_write_register_or(cif_dev, CIF_REG_GLB_INTEN, int_en);
 
 	if (user == 0) {
-		if (priv->mode.rdbk_mode == RKISP_VICAP_ONLINE_UNITE) {
-			width /= 2;
-			width += RKMOUDLE_UNITE_EXTEND_PIXEL;
-		} else if (priv->toisp_inf.link_mode == TOISP_UNITE) {
+		if (priv->mode.rdbk_mode == RKISP_VICAP_ONLINE_UNITE ||
+		    (capture_info->mode == RKMODULE_MULTI_DEV_COMBINE_ONE &&
+		     priv->toisp_inf.link_mode == TOISP_UNITE))
 			width = priv->cap_info.width / 2 + RKMOUDLE_UNITE_EXTEND_PIXEL;
-		}
 		rkcif_write_register(cif_dev, CIF_REG_TOISP0_CTRL, ctrl_ch0);
 		rkcif_write_register(cif_dev, CIF_REG_TOISP0_CROP,
 			offset_x | (offset_y << 16));
