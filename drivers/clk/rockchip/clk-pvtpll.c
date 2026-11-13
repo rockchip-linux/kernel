@@ -51,6 +51,7 @@ struct pvtpll_table {
 	u32 length_frac;
 	u32 ring_sel;
 	u32 volt_sel_thr;
+	u32 volt_sel_step;
 };
 
 struct rockchip_clock_pvtpll_info {
@@ -111,6 +112,20 @@ struct otp_opp_info {
 	.volt_sel_thr = _volt_sel_thr,				\
 }
 
+/*
+ * Same as ROCKCHIP_PVTPLL_VOLT_SEL(), but allows overriding the length step
+ * applied per volt_sel level for this specific rate. When _volt_sel_step is
+ * non-zero it takes precedence over info->pvtpll_adjust_factor.
+ */
+#define ROCKCHIP_PVTPLL_VOLT_SEL_STEP(_rate, _sel, _len, _volt_sel_thr, _step)	\
+{								\
+	.rate = _rate##U,					\
+	.ring_sel = _sel,					\
+	.length = _len,						\
+	.volt_sel_thr = _volt_sel_thr,				\
+	.volt_sel_step = _step,					\
+}
+
 static struct pvtpll_table rv1103b_core_pvtpll_table[] = {
 	/* rate_hz, ring_sel, length */
 	ROCKCHIP_PVTPLL_VOLT_SEL(1608000000, 1, 6, 7),
@@ -138,6 +153,35 @@ static struct pvtpll_table rv1103b_npu_pvtpll_table[] = {
 	ROCKCHIP_PVTPLL_VOLT_SEL(900000000, 1, 12, 6),
 	ROCKCHIP_PVTPLL_VOLT_SEL(800000000, 1, 12, 4),
 	ROCKCHIP_PVTPLL_VOLT_SEL(700000000, 1, 32, 4),
+};
+
+static struct pvtpll_table rv1106bs_core_pvtpll_table[] = {
+	/* rate_hz, ring_sel, length, volt_sel_thr, volt_sel_step*/
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1608000000, 1, 16, 0, 0),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1512000000, 1, 18, 0, 0),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1416000000, 1, 18, 7, 2),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1296000000, 1, 20, 5, 2),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1200000000, 1, 20, 3, 2),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1008000000, 1, 38, 3, 2),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(816000000, 1, 58, 3, 4),
+};
+
+static struct pvtpll_table rv1106bs_enc_pvtpll_table[] = {
+	/* rate_hz, ring_se, length */
+	ROCKCHIP_PVTPLL(500000000, 1, 46),
+};
+
+static struct pvtpll_table rv1106bs_isp_pvtpll_table[] = {
+	/* rate_hz, ring_se, length */
+	ROCKCHIP_PVTPLL(400000000, 1, 160),
+};
+
+static struct pvtpll_table rv1106bs_npu_pvtpll_table[] = {
+	/* rate_hz, ring_sel, length, volt_sel_thr, volt_sel_step*/
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(1000000000, 1, 28, 0, 0),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(900000000, 1, 28, 6, 6),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(800000000, 1, 28, 4, 6),
+	ROCKCHIP_PVTPLL_VOLT_SEL_STEP(700000000, 1, 32, 2, 6),
 };
 
 static struct pvtpll_table rk3506_core_pvtpll_table[] = {
@@ -335,14 +379,19 @@ static int pvtpll_volt_sel_adjust_linear(struct rockchip_clock_pvtpll *pvtpll,
 {
 	struct pvtpll_table *table = pvtpll->info->table;
 	unsigned int size = pvtpll->info->table_size;
-	unsigned int factor = pvtpll->info->pvtpll_adjust_factor;
 	uint32_t delta_len = 0;
+	u32 factor;
 	int i;
 
 	for (i = 0; i < size; i++) {
 		if (!table[i].volt_sel_thr)
 			continue;
 		if (volt_sel >= table[i].volt_sel_thr) {
+			if (table[i].volt_sel_step)
+				factor = table[i].volt_sel_step;
+			else
+				factor = pvtpll->info->pvtpll_adjust_factor;
+
 			delta_len = (volt_sel - table[i].volt_sel_thr + 1) * factor;
 			table[i].length += delta_len;
 			if (table[i].length > pvtpll->info->max_length)
@@ -574,6 +623,45 @@ static const struct rockchip_clock_pvtpll_info rv1103b_npu_pvtpll_data = {
 	.pvtpll_calibrate = rv1103b_pvtpll_calibrate,
 };
 
+static const struct rockchip_clock_pvtpll_info rv1106bs_core_pvtpll_data = {
+	.config = rv1103b_pvtpll_configs,
+	.table_size = ARRAY_SIZE(rv1106bs_core_pvtpll_table),
+	.table = rv1106bs_core_pvtpll_table,
+	.pvtpll_volt_sel_adjust = pvtpll_volt_sel_adjust_linear,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
+	.calibrate_length_step = 2,
+	.calibrate_freq_per_step = 30,
+	.pvtpll_calibrate = rv1103b_pvtpll_calibrate,
+};
+
+static const struct rockchip_clock_pvtpll_info rv1106bs_enc_pvtpll_data = {
+	.config = rv1103b_pvtpll_configs,
+	.table_size = ARRAY_SIZE(rv1106bs_enc_pvtpll_table),
+	.table = rv1106bs_enc_pvtpll_table,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
+	.calibrate_length_step = 8,
+	.calibrate_freq_per_step = 25,
+	.pvtpll_calibrate = rv1103b_pvtpll_calibrate,
+};
+
+static const struct rockchip_clock_pvtpll_info rv1106bs_isp_pvtpll_data = {
+	.config = rv1103b_pvtpll_configs,
+	.table_size = ARRAY_SIZE(rv1106bs_isp_pvtpll_table),
+	.table = rv1106bs_isp_pvtpll_table,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
+};
+
+static const struct rockchip_clock_pvtpll_info rv1106bs_npu_pvtpll_data = {
+	.config = rv1103b_pvtpll_configs,
+	.table_size = ARRAY_SIZE(rv1106bs_npu_pvtpll_table),
+	.table = rv1106bs_npu_pvtpll_table,
+	.pvtpll_volt_sel_adjust = pvtpll_volt_sel_adjust_linear,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
+	.calibrate_length_step = 4,
+	.calibrate_freq_per_step = 25,
+	.pvtpll_calibrate = rv1103b_pvtpll_calibrate,
+};
+
 static const struct rockchip_clock_pvtpll_info rk3506_core_pvtpll_data = {
 	.config = rk3506_pvtpll_configs,
 	.table_size = ARRAY_SIZE(rk3506_core_pvtpll_table),
@@ -601,6 +689,22 @@ static const struct of_device_id rockchip_clock_pvtpll_match[] = {
 	{
 		.compatible = "rockchip,rv1103b-npu-pvtpll",
 		.data = (void *)&rv1103b_npu_pvtpll_data,
+	},
+	{
+		.compatible = "rockchip,rv1106bs-core-pvtpll",
+		.data = (void *)&rv1106bs_core_pvtpll_data,
+	},
+	{
+		.compatible = "rockchip,rv1106bs-enc-pvtpll",
+		.data = (void *)&rv1106bs_enc_pvtpll_data,
+	},
+	{
+		.compatible = "rockchip,rv1106bs-isp-pvtpll",
+		.data = (void *)&rv1106bs_isp_pvtpll_data,
+	},
+	{
+		.compatible = "rockchip,rv1106bs-npu-pvtpll",
+		.data = (void *)&rv1106bs_npu_pvtpll_data,
 	},
 	{
 		.compatible = "rockchip,rk3506-core-pvtpll",
