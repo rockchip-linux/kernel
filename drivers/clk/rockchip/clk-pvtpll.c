@@ -30,7 +30,7 @@
 #define RV1103B_GCK_RING_LEN_SEL_MASK		0x1ff
 #define RV1103B_GCK_RING_SEL_OFFSET		10
 #define RV1103B_GCK_RING_SEL_MASK		0x07
-#define RV1103B_PVTPLL_MAX_LENGTH		0x1ff
+#define RV1103B_PVTPLL_MAX_LENGTH		0xff
 #define RV1103B_PVTPLL_GCK_CNT_AVG		0x54
 
 #define RK3506_GRF_CORE_PVTPLL_CON0_L		0x00
@@ -59,6 +59,7 @@ struct rockchip_clock_pvtpll_info {
 	unsigned int jm_table_size;
 	struct pvtpll_table *jm_table;
 	unsigned int pvtpll_adjust_factor;
+	u32 max_length;
 	unsigned int calibrate_length_step;
 	unsigned int calibrate_freq_per_step;
 	int (*config)(struct rockchip_clock_pvtpll *pvtpll,
@@ -344,8 +345,8 @@ static int pvtpll_volt_sel_adjust_linear(struct rockchip_clock_pvtpll *pvtpll,
 		if (volt_sel >= table[i].volt_sel_thr) {
 			delta_len = (volt_sel - table[i].volt_sel_thr + 1) * factor;
 			table[i].length += delta_len;
-			if (table[i].length > RK3506_PVTPLL_MAX_LENGTH)
-				table[i].length = RK3506_PVTPLL_MAX_LENGTH;
+			if (table[i].length > pvtpll->info->max_length)
+				table[i].length = pvtpll->info->max_length;
 
 			/* update new pvtpll config for current rate */
 			if (table[i].rate == pvtpll->cur_rate)
@@ -448,8 +449,8 @@ static void rockchip_adjust_pvtpll_by_otp(struct device *dev,
 			continue;
 
 		table[i].length += opp_info.length;
-		if (table[i].length > RK3506_PVTPLL_MAX_LENGTH)
-			table[i].length = RK3506_PVTPLL_MAX_LENGTH;
+		if (table[i].length > pvtpll->info->max_length)
+			table[i].length = pvtpll->info->max_length;
 	}
 }
 
@@ -479,6 +480,8 @@ static int rv1103b_pvtpll_calibrate(struct rockchip_clock_pvtpll *pvtpll)
 	length = length_ori;
 	delta = rate - target_rate;
 	length += (delta / freq_per_step) * length_step;
+	if (length > pvtpll->info->max_length)
+		length = pvtpll->info->max_length;
 	val = HIWORD_UPDATE(length, RV1103B_GCK_RING_LEN_SEL_MASK,
 			    RV1103B_GCK_RING_LEN_SEL_OFFSET);
 	ret = regmap_write(pvtpll->regmap, RV1103B_PVTPLL_GCK_LEN, val);
@@ -499,6 +502,8 @@ static int rv1103b_pvtpll_calibrate(struct rockchip_clock_pvtpll *pvtpll)
 			length -= length_step;
 		if (length < length_ori)
 			break;
+		if (length > pvtpll->info->max_length)
+			length = pvtpll->info->max_length;
 
 		val = HIWORD_UPDATE(length, RV1103B_GCK_RING_LEN_SEL_MASK,
 				    RV1103B_GCK_RING_LEN_SEL_OFFSET);
@@ -533,6 +538,7 @@ static const struct rockchip_clock_pvtpll_info rv1103b_core_pvtpll_data = {
 	.table_size = ARRAY_SIZE(rv1103b_core_pvtpll_table),
 	.table = rv1103b_core_pvtpll_table,
 	.pvtpll_adjust_factor = 4,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
 	.pvtpll_volt_sel_adjust = pvtpll_volt_sel_adjust_linear,
 	.calibrate_length_step = 2,
 	.calibrate_freq_per_step = 30,
@@ -543,6 +549,7 @@ static const struct rockchip_clock_pvtpll_info rv1103b_enc_pvtpll_data = {
 	.config = rv1103b_pvtpll_configs,
 	.table_size = ARRAY_SIZE(rv1103b_enc_pvtpll_table),
 	.table = rv1103b_enc_pvtpll_table,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
 	.calibrate_length_step = 8,
 	.calibrate_freq_per_step = 25,
 	.pvtpll_calibrate = rv1103b_pvtpll_calibrate,
@@ -552,6 +559,7 @@ static const struct rockchip_clock_pvtpll_info rv1103b_isp_pvtpll_data = {
 	.config = rv1103b_pvtpll_configs,
 	.table_size = ARRAY_SIZE(rv1103b_isp_pvtpll_table),
 	.table = rv1103b_isp_pvtpll_table,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
 };
 
 static const struct rockchip_clock_pvtpll_info rv1103b_npu_pvtpll_data = {
@@ -559,6 +567,7 @@ static const struct rockchip_clock_pvtpll_info rv1103b_npu_pvtpll_data = {
 	.table_size = ARRAY_SIZE(rv1103b_npu_pvtpll_table),
 	.table = rv1103b_npu_pvtpll_table,
 	.pvtpll_adjust_factor = 6,
+	.max_length = RV1103B_PVTPLL_MAX_LENGTH,
 	.pvtpll_volt_sel_adjust = pvtpll_volt_sel_adjust_linear,
 	.calibrate_length_step = 4,
 	.calibrate_freq_per_step = 25,
@@ -572,6 +581,7 @@ static const struct rockchip_clock_pvtpll_info rk3506_core_pvtpll_data = {
 	.jm_table_size = ARRAY_SIZE(rk3506j_core_pvtpll_table),
 	.jm_table = rk3506j_core_pvtpll_table,
 	.pvtpll_adjust_factor = 1,
+	.max_length = RK3506_PVTPLL_MAX_LENGTH,
 	.pvtpll_volt_sel_adjust = pvtpll_volt_sel_adjust_linear,
 };
 
