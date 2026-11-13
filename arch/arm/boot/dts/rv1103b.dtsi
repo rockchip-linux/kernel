@@ -1734,21 +1734,21 @@
 
 		opp-594000000 {
 			opp-hz = /bits/ 64 <594000000>;
-			opp-microvolt = <850000 850000 1000000>;
+			opp-microvolt = <850000 850000 1050000>;
 			opp-microvolt-L0 = <900000 900000 1050000>;
 			opp-microvolt-L1 = <900000 900000 1050000>;
 			opp-microvolt-L2 = <875000 875000 1050000>;
 		};
 		opp-700000000 {
 			opp-hz = /bits/ 64 <700000000>;
-			opp-microvolt = <850000 850000 1000000>;
+			opp-microvolt = <850000 850000 1050000>;
 			opp-microvolt-L0 = <900000 900000 1050000>;
 			opp-microvolt-L1 = <900000 900000 1050000>;
 			opp-microvolt-L2 = <875000 875000 1050000>;
 		};
 		opp-800000000 {
 			opp-hz = /bits/ 64 <800000000>;
-			opp-microvolt = <850000 850000 1000000>;
+			opp-microvolt = <850000 850000 1050000>;
 			opp-microvolt-L0 = <900000 900000 1050000>;
 			opp-microvolt-L1 = <900000 900000 1050000>;
 			opp-microvolt-L2 = <875000 875000 1050000>;
