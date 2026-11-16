@@ -1006,11 +1006,11 @@
 			bits = <0 2>;
 			phandle = <&cpu_tsadc_trim_h_s>; /* for U-Boot */
 		};
-		macphy_txamp_s: macphy-txamp@2d {
-			reg = <0x2d 0x2>;
+		macphy_txamp_s: macphy-txamp@2c {
+			reg = <0x2c 0x2>;
 		};
-		macphy_adc_offset_s: macphy-adc-offset@33 {
-			reg = <0x33 0x2>;
+		macphy_adc_offset_s: macphy-adc-offset@32 {
+			reg = <0x32 0x2>;
 		};
 		cpu_pvtpll_s: cpu-pvtpll@36 {
 			reg = <0x36 0x2>;
