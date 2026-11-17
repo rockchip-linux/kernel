@@ -970,6 +970,7 @@
 				pinctrl-names = "default";
 				pinctrl-0 = <&eth_led_link_pins &eth_led_spd_pins>;
 				bgs,increment = <2>;
+				rockchip,fephy-variant = <1>;
 				rockchip,macphy = <&macphy>;
 				rockchip,thermal-zone = "soc-thermal";
 			};
