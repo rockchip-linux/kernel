@@ -57,11 +57,17 @@
 #define MDI_OFFSET_MAX				3
 
 #define DEFAULT_TXAMP				0x9
+#define DEFAULT_TXAMP_VARIANT_1			0xf
 #define TXAMP_FIELD				GENMASK(4, 0)
 
 enum rockchip_fephy_version {
 	RK_FEPHY_VERSION0 = 0,
 	RK_FEPHY_VERSION1
+};
+
+enum rockchip_fephy_variant {
+	FEPHY_VARIANT_DEFAULT = 0,
+	FEPHY_VARIANT_1 = 1,
 };
 
 enum {
@@ -86,6 +92,7 @@ struct rockchip_fephy_priv {
 	struct regmap *regs;
 	bool idle;
 	bool wol_irq_enabled;
+	enum rockchip_fephy_variant variant;
 	/* Set while suspending: blocks (re-)arming of service_task so the
 	 * low-power polling and its GRF writes stay stopped across system
 	 * suspend, even if the phy state machine still fires
@@ -304,8 +311,17 @@ static int rockchip_fephy_enable_low_power_state(struct phy_device *phydev, bool
 static int rockchip_fephy_config_init(struct phy_device *phydev)
 {
 	struct rockchip_fephy_priv *priv = phydev->priv;
-	u32 val;
+	u32 val, sel;
 	int ret;
+
+	/* spare<11> = 0 */
+	if (priv->variant == FEPHY_VARIANT_1) {
+		if (rockchip_fephy_group_read(phydev, GROUP_AFE, 0x1b, &sel))
+			phydev_warn(phydev, "read AFE 0x1b failed\n");
+		else if (rockchip_fephy_group_write(phydev, GROUP_AFE, 0x1b,
+						    (u16)(sel & ~BIT(11))))
+			phydev_warn(phydev, "clear spare<11> failed\n");
+	}
 
 	/* LED Control, default:0x7f */
 	ret = phy_write(phydev, MII_LED_CTRL, 0x7aa);
@@ -332,8 +348,6 @@ static int rockchip_fephy_config_init(struct phy_device *phydev)
 		return ret;
 
 	if (priv->clk_rate == 24000000) {
-		u32 sel;
-
 		/* pll cp cur sel */
 		ret = rockchip_fephy_group_read(phydev, GROUP_AFE, 0x3, &sel);
 		if (ret)
@@ -867,6 +881,7 @@ static const struct attribute_group rockchip_fephy_phy_param_group = {
 static int rockchip_fephy_probe(struct phy_device *phydev)
 {
 	struct rockchip_fephy_priv *priv;
+	u32 variant;
 	int ret, val;
 
 	priv = devm_kzalloc(&phydev->mdio.dev, sizeof(*priv), GFP_KERNEL);
@@ -884,6 +899,18 @@ static int rockchip_fephy_probe(struct phy_device *phydev)
 	 */
 	if (device_property_read_u32(&phydev->mdio.dev, "clock-frequency", &priv->clk_rate))
 		priv->clk_rate = 50000000;
+
+	priv->variant = FEPHY_VARIANT_DEFAULT;
+	if (!device_property_read_u32(&phydev->mdio.dev,
+				      "rockchip,fephy-variant", &variant)) {
+		if (variant > FEPHY_VARIANT_1) {
+			phydev_warn(phydev,
+				    "unknown variant %u (valid 0..%d), use default\n",
+				    variant, FEPHY_VARIANT_1);
+			variant = FEPHY_VARIANT_DEFAULT;
+		}
+		priv->variant = variant;
+	}
 
 	priv->phydev = phydev;
 
@@ -928,7 +955,8 @@ static int rockchip_fephy_probe(struct phy_device *phydev)
 
 	ret = rockchip_fephy_get_txamp_from_nvmem(phydev, priv);
 	if (ret || !priv->txamp)
-		priv->txamp = DEFAULT_TXAMP;
+		priv->txamp = (priv->variant == FEPHY_VARIANT_1) ?
+			      DEFAULT_TXAMP_VARIANT_1 : DEFAULT_TXAMP;
 
 	ret = rockchip_fephy_get_adc_offset_from_nvmem(phydev, priv);
 	if (ret) {
