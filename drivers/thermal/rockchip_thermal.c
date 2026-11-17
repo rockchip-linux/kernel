@@ -371,6 +371,17 @@ static const struct tsadc_table rv1106_code_table[] = {
 	{TSADCV2_DATA_MASK, MAX_TEMP},
 };
 
+static const struct tsadc_table rv1106bs_code_table[] = {
+	{0, MIN_TEMP},
+	{362, MIN_TEMP},
+	{395, -40000},
+	{503, 25000},
+	{604, 85000},
+	{672, 125000},
+	{757, MAX_TEMP},
+	{TSADCV3_DATA_MASK, MAX_TEMP},
+};
+
 static const struct tsadc_table rv1108_table[] = {
 	{0, MIN_TEMP},
 	{342, MIN_TEMP},
@@ -1652,6 +1663,29 @@ static const struct rockchip_tsadc_chip rv1106_tsadc_data = {
 	},
 };
 
+static const struct rockchip_tsadc_chip rv1106bs_tsadc_data = {
+	.chn_id[SENSOR_CPU] = 0, /* cpu sensor is channel 0 */
+	.chn_num = 1, /* one channel for tsadc */
+	.tshut_mode = TSHUT_MODE_CRU, /* default TSHUT via CRU */
+	.tshut_polarity = TSHUT_LOW_ACTIVE, /* default TSHUT LOW ACTIVE */
+	.tshut_temp = 95000,
+	.initialize = rk_tsadcv13_initialize,
+	.irq_ack = rk_tsadcv4_irq_ack,
+	.control = rk_tsadcv4_control,
+	.get_temp = rk_tsadcv4_get_temp,
+	.set_alarm_temp = rk_tsadcv3_alarm_temp,
+	.set_tshut_temp = rk_tsadcv3_tshut_temp,
+	.set_tshut_mode = rk_tsadcv4_tshut_mode,
+	.get_trim_code = rk_tsadcv2_get_trim_code,
+	.trim_slope = 594,
+	.table = {
+		.id = rv1106bs_code_table,
+		.length = ARRAY_SIZE(rv1106bs_code_table),
+		.data_mask = TSADCV3_DATA_MASK,
+		.mode = ADC_INCREMENT,
+	},
+};
+
 static const struct rockchip_tsadc_chip rv1108_tsadc_data = {
 	.chn_id[SENSOR_CPU] = 0, /* cpu sensor is channel 0 */
 	.chn_num = 1, /* one channel for tsadc */
@@ -2491,6 +2525,8 @@ static int rockchip_thermal_probe(struct platform_device *pdev)
 		thermal->chip = &px30s_tsadc_data;
 	if (soc_is_rk3308bs())
 		thermal->chip = &rk3308bs_tsadc_data;
+	if (soc_is_rv1106bs())
+		thermal->chip = &rv1106bs_tsadc_data;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	thermal->regs = devm_ioremap_resource(&pdev->dev, res);
