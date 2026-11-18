@@ -166,7 +166,7 @@ static struct rockchip_clk_branch rv1103b_clk_branches[] __initdata = {
 			RV1103B_CLKSEL_CON(37), 12, 1, MFLAGS, 13, 3, DFLAGS),
 
 	/* pd_top */
-	COMPOSITE_NOMUX(CLK_GPLL_DIV24, "clk_gpll_div24", "gpll", 0,
+	COMPOSITE_NOMUX(CLK_GPLL_DIV24, "clk_gpll_div24", "gpll", CLK_IS_CRITICAL,
 			RV1103B_CLKSEL_CON(0), 0, 5, DFLAGS,
 			RV1103B_CLKGATE_CON(0), 0, GFLAGS),
 	COMPOSITE_NOMUX(CLK_GPLL_DIV12, "clk_gpll_div12", "gpll", 0,
