@@ -6,6 +6,7 @@
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -422,27 +423,60 @@ static struct rkcif_device *rkcif_get_switch_dev(struct rkcif_device *cif_dev)
 static int rkcif_init_switch_info(struct rkcif_device *cif_dev)
 {
 	cif_dev->csi_host_idx = cif_dev->switch_info.host_idx;
-	cif_dev->switch_info.is_init = true;
 	cif_dev->switch_info.switch_dev = rkcif_get_switch_dev(cif_dev);
 	if (!cif_dev->switch_info.switch_dev)
 		return -EINVAL;
-	if (IS_ERR(cif_dev->switch_info.gpio_pin))
+	if (!cif_dev->switch_info.gpio_pin)
 		cif_dev->switch_info.gpio_pin = cif_dev->switch_info.switch_dev->switch_info.gpio_pin;
+	if (!cif_dev->switch_info.gpio_pin) {
+		dev_err(cif_dev->dev, "no valid switch gpio\n");
+		return -EINVAL;
+	}
+	/*
+	 * rkcif_switch_change() runs from the frame boundary irq (the
+	 * rdbk/DMA pingpong and the online-toisp change_to_online paths),
+	 * so the line must be driven atomically; the paired link cannot
+	 * work without this gpio, refuse it instead of running with an
+	 * unusable switch
+	 */
+	if (gpiod_cansleep(cif_dev->switch_info.gpio_pin)) {
+		dev_err(cif_dev->dev, "switch gpio may sleep, unsupported\n");
+		return -EINVAL;
+	}
 	return 0;
 }
 
 static int rkcif_init_switch_infos(struct rkcif_device *cif_dev)
 {
+	struct rkcif_device *partner = NULL;
 	int ret = 0;
 
 	mutex_lock(&cif_dev->hw_dev->switch_mutex_lock[cif_dev->switch_info.host_idx]);
 	if (!cif_dev->switch_info.is_init) {
-		cif_dev->switch_info.is_active = true;
 		ret = rkcif_init_switch_info(cif_dev);
-		if (!ret)
-			ret = rkcif_init_switch_info(cif_dev->switch_info.switch_dev);
-		if (cif_dev->sditf[0]->mode_src.rdbk_mode > RKISP_VICAP_RDBK_AIQ)
-			rkcif_switch_change(cif_dev, !!cif_dev->switch_info.gpio_val);
+		if (!ret) {
+			partner = cif_dev->switch_info.switch_dev;
+			ret = rkcif_init_switch_info(partner);
+		}
+		if (!ret) {
+			cif_dev->switch_info.is_active = true;
+			cif_dev->switch_info.is_init = true;
+			partner->switch_info.is_init = true;
+			if (cif_dev->sditf[0]->mode_src.rdbk_mode > RKISP_VICAP_RDBK_AIQ)
+				rkcif_switch_change(cif_dev, !!cif_dev->switch_info.gpio_val);
+		} else {
+			/*
+			 * the pair cannot work without the switch; disable it
+			 * so other paths cannot drive an unvalidated gpio
+			 */
+			partner = cif_dev->switch_info.switch_dev;
+			cif_dev->switch_info.is_active = false;
+			cif_dev->switch_info.is_use_switch = false;
+			if (partner) {
+				partner->switch_info.is_active = false;
+				partner->switch_info.is_use_switch = false;
+			}
+		}
 	}
 	mutex_unlock(&cif_dev->hw_dev->switch_mutex_lock[cif_dev->switch_info.host_idx]);
 	return ret;
@@ -488,8 +522,11 @@ static long sditf_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 		}
 		memcpy(&priv->mode_src, mode, sizeof(*mode));
 
-		if (cif_dev->switch_info.is_use_switch)
+		if (cif_dev->switch_info.is_use_switch) {
 			ret = rkcif_init_switch_infos(cif_dev);
+			if (ret)
+				return ret;
+		}
 
 		if (cif_dev->is_thunderboot &&
 		    cif_dev->is_thunderboot_start) {

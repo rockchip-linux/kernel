@@ -3114,10 +3114,18 @@ static void rkcif_parse_switch_info(struct rkcif_device *cif_dev)
 				   OF_CIF_SWITCH_HOST_IDX,
 				   &cif_dev->switch_info.host_idx);
 	if (ret == 0) {
+		if (cif_dev->switch_info.host_idx >= RKCIF_MAX_SWITCH_GROUP) {
+			dev_err(cif_dev->dev, "invalid switch-host-idx %u\n",
+				cif_dev->switch_info.host_idx);
+			return;
+		}
 		cif_dev->switch_info.is_use_switch = true;
 		cif_dev->switch_info.gpio_pin = devm_gpiod_get(cif_dev->dev, "switch", GPIOD_OUT_LOW);
-		if (IS_ERR(cif_dev->switch_info.gpio_pin))
-			dev_err(cif_dev->dev, "get switch gpio failed\n");
+		if (IS_ERR(cif_dev->switch_info.gpio_pin)) {
+			dev_err(cif_dev->dev, "get switch gpio failed %ld\n",
+				PTR_ERR(cif_dev->switch_info.gpio_pin));
+			cif_dev->switch_info.gpio_pin = NULL;
+		}
 		ret = of_property_read_u32(node,
 					   OF_CIF_SWITCH_GPIO_VAL,
 					   &cif_dev->switch_info.gpio_val);

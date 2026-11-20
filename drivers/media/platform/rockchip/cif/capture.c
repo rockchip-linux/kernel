@@ -15150,11 +15150,7 @@ static void rkcif_check_one_to_multi_sub_stream_stop_state(struct rkcif_device *
 
 void rkcif_switch_change(struct rkcif_device *cif_dev, bool is_switch)
 {
-	if (is_switch) {
-		gpiod_direction_output_raw(cif_dev->switch_info.gpio_pin, 1);
-	} else {
-		gpiod_direction_output_raw(cif_dev->switch_info.gpio_pin, 0);
-	}
+	gpiod_set_value(cif_dev->switch_info.gpio_pin, is_switch);
 }
 
 /*
