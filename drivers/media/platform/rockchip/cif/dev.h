@@ -1232,6 +1232,7 @@ void rkcif_set_sof(struct rkcif_device *cif_dev, u32 seq);
 
 void rkcif_set_sensor_streamon_in_sync_mode(struct rkcif_device *cif_dev);
 void rkcif_switch_change(struct rkcif_device *cif_dev, bool is_switch);
+int rkcif_sensor_switch_prepare(struct rkcif_device *cif_dev);
 int rkcif_sensor_set_power(struct rkcif_stream *stream, int on);
 
 #endif

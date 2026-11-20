@@ -204,6 +204,12 @@ static ssize_t rkcif_store_mipi_switch_status(struct device *dev,
 	}
 	ret = kstrtoint(buf, 0, &val);
 	if (!ret) {
+		ret = rkcif_sensor_switch_prepare(cif_dev);
+		if (ret) {
+			dev_err(cif_dev->dev,
+				"set sensor switch gpio direction failed\n");
+			return ret;
+		}
 		cif_dev->sensor_switch.is_need_switch = true;
 		dev_info(cif_dev->dev, "manual switch mipi\n");
 		/* notify the sensor driver to switch its dev */
@@ -3132,7 +3138,7 @@ static void rkcif_parse_sensor_switch(struct rkcif_device *cif_dev)
 	 */
 	cif_dev->sensor_switch.gpio_pin =
 		devm_gpiod_get_optional(cif_dev->dev, "sensor-switch",
-			is_thunderboot ? GPIOD_ASIS : GPIOD_OUT_LOW);
+					GPIOD_ASIS);
 	if (IS_ERR(cif_dev->sensor_switch.gpio_pin)) {
 		dev_err(cif_dev->dev, "get sensor switch gpio failed\n");
 		cif_dev->sensor_switch.gpio_pin = NULL;
@@ -3141,7 +3147,19 @@ static void rkcif_parse_sensor_switch(struct rkcif_device *cif_dev)
 	if (!cif_dev->sensor_switch.gpio_pin)
 		return;
 
-	cif_dev->sensor_switch.is_use = true;
+	/*
+	 * the mux is flipped in the frame boundary irq, so the line must be
+	 * driven atomically; a line behind an i2c/spi expander would sleep in
+	 * the irq handler, leave the feature disabled for such a board
+	 */
+	if (gpiod_cansleep(cif_dev->sensor_switch.gpio_pin)) {
+		dev_err(cif_dev->dev,
+			"sensor switch gpio may sleep, disabled\n");
+		devm_gpiod_put(cif_dev->dev, cif_dev->sensor_switch.gpio_pin);
+		cif_dev->sensor_switch.gpio_pin = NULL;
+		return;
+	}
+
 	ret = of_property_read_u32(node,
 				   OF_CIF_SENSOR_SWITCH_GPIO_VAL,
 				   &cif_dev->sensor_switch.gpio_val);
@@ -3150,12 +3168,39 @@ static void rkcif_parse_sensor_switch(struct rkcif_device *cif_dev)
 	/*
 	 * align the real level with the software side value, otherwise the
 	 * first flip would keep the level unchanged and swap the meaning of
-	 * the two sides; thunderboot keeps the loader state instead (ASIS)
+	 * the two sides.  configure the output direction here, in process
+	 * context: the runtime flip uses gpiod_set_value(), which only writes
+	 * the output register, while gpiod_direction_output() also runs
+	 * set_config()/set_bias() and is not guaranteed to be atomic for
+	 * pinctrl-backed gpio chips.  thunderboot leaves the line as the
+	 * loader set it, including its direction.
 	 */
-	if (!is_thunderboot)
-		gpiod_direction_output_raw(cif_dev->sensor_switch.gpio_pin,
-					   !!cif_dev->sensor_switch.gpio_val);
+	if (!is_thunderboot) {
+		ret = gpiod_direction_output(cif_dev->sensor_switch.gpio_pin,
+					     !!cif_dev->sensor_switch.gpio_val);
+		if (ret) {
+			dev_err(cif_dev->dev,
+				"set sensor switch gpio direction failed\n");
+			devm_gpiod_put(cif_dev->dev,
+				       cif_dev->sensor_switch.gpio_pin);
+			cif_dev->sensor_switch.gpio_pin = NULL;
+			return;
+		}
+	}
+	cif_dev->sensor_switch.is_use = true;
 	init_completion(&cif_dev->sensor_switch.rx_completion);
+}
+
+/*
+ * The runtime flip only writes the output register.  Configure the
+ * direction again from the process context paths that arm the switch, so
+ * thunderboot does not depend on the loader having left the line as output
+ * and the level is aligned with the current software side.
+ */
+int rkcif_sensor_switch_prepare(struct rkcif_device *cif_dev)
+{
+	return gpiod_direction_output(cif_dev->sensor_switch.gpio_pin,
+				      !!cif_dev->sensor_switch.gpio_val);
 }
 
 static void rkcif_parse_dts(struct rkcif_device *cif_dev)

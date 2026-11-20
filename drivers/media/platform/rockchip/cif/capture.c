@@ -10075,6 +10075,13 @@ static long rkcif_ioctl_default(struct file *file, void *fh,
 		if (!mipi_switch_info->switch_enable)
 			return -EINVAL;
 
+		ret = rkcif_sensor_switch_prepare(dev);
+		if (ret) {
+			v4l2_err(&dev->v4l2_dev,
+				 "set sensor switch gpio direction failed\n");
+			return ret;
+		}
+
 		/*
 		 * Expected order: FLIP_START (stop capture at FE) then SWITCH.
 		 * If capture is already held off by flip, switch immediately in
@@ -10084,8 +10091,8 @@ static long rkcif_ioctl_default(struct file *file, void *fh,
 			dev->sensor_switch.is_need_switch = false;
 			dev->sensor_switch.is_sensor_switch = false;
 			dev->sensor_switch.gpio_val = !dev->sensor_switch.gpio_val;
-			gpiod_direction_output_raw(dev->sensor_switch.gpio_pin,
-						   !!dev->sensor_switch.gpio_val);
+			gpiod_set_value(dev->sensor_switch.gpio_pin,
+					!!dev->sensor_switch.gpio_val);
 			dev->sensor_switch.last_seq = stream->frame_idx;
 			v4l2_info(&dev->v4l2_dev,
 				  "capture already off (in flip), switch now, last_seq %d\n",
@@ -15364,11 +15371,12 @@ void rkcif_irq_pingpong_v1(struct rkcif_device *cif_dev)
 				/* flip the sensor-select mux at the frame boundary */
 				sensor_sw_dev->sensor_switch.gpio_val =
 					!sensor_sw_dev->sensor_switch.gpio_val;
-				gpiod_direction_output_raw(sensor_sw_dev->sensor_switch.gpio_pin,
-							   !!sensor_sw_dev->sensor_switch.gpio_val);
+				gpiod_set_value(sensor_sw_dev->sensor_switch.gpio_pin,
+						!!sensor_sw_dev->sensor_switch.gpio_val);
 				sensor_sw_dev->sensor_switch.is_need_switch = false;
 				sensor_sw_dev->sensor_switch.is_sensor_switch = true;
-				dev_info(sensor_sw_dev->dev, "rx complete\n");
+				v4l2_dbg(3, rkcif_debug, &sensor_sw_dev->v4l2_dev,
+					 "rx complete\n");
 				complete(&sensor_sw_dev->sensor_switch.rx_completion);
 			}
 			if (sensor_sw_dev->sensor_switch.is_sensor_switch)
