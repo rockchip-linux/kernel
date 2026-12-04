@@ -65,6 +65,10 @@ struct rk817_codec_priv {
 	struct rk808 *rk817;
 	struct clk *mclk;
 	struct mutex clk_lock;
+	/* serializes I2SRX_EN/I2STX_EN against the digital clock restarts */
+	struct mutex i2s_lock;
+	bool i2srx_on;
+	bool i2stx_on;
 
 	unsigned int clk_capture;
 	unsigned int clk_playback;
@@ -310,8 +314,36 @@ static int rk817_reset(struct snd_soc_component *component)
 	return 0;
 }
 
+/*
+ * DAC_DIG_CLK_MASK and ADC_DIG_CLK_MASK cover I2SRX_EN and I2STX_EN, so every
+ * digital clock restart switches the I2S interface off. It has to stay off
+ * until its clocks run again, otherwise left and right may come up swapped.
+ * Switch it back on afterwards when a stream is running, as mute_stream()
+ * only does so on the next prepare.
+ */
+static void rk817_i2srx_restore(struct snd_soc_component *component)
+{
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	if (rk817->i2srx_on)
+		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
+					      I2SRX_EN_MASK, I2SRX_EN);
+}
+
+static void rk817_i2stx_restore(struct snd_soc_component *component)
+{
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	if (rk817->i2stx_on)
+		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
+					      I2STX_EN_MASK, I2STX_EN);
+}
+
 static int rk817_restart_dac_digital_clk(struct snd_soc_component *component)
 {
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&rk817->i2s_lock);
 	snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
 				      PWD_DACBIAS_MASK, PWD_DACBIAS_DOWN);
 	usleep_range(500, 600);
@@ -324,12 +356,17 @@ static int rk817_restart_dac_digital_clk(struct snd_soc_component *component)
 	usleep_range(500, 600);
 	snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
 				      PWD_DACBIAS_MASK, PWD_DACBIAS_ON);
+	rk817_i2srx_restore(component);
+	mutex_unlock(&rk817->i2s_lock);
 
 	return 0;
 }
 
 static int rk817_restart_dac_digital_clk_and_apll(struct snd_soc_component *component)
 {
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&rk817->i2s_lock);
 	snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
 				      PWD_DACBIAS_MASK, PWD_DACBIAS_DOWN);
 	usleep_range(500, 600);
@@ -347,24 +384,34 @@ static int rk817_restart_dac_digital_clk_and_apll(struct snd_soc_component *comp
 	usleep_range(500, 600);
 	snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
 				      PWD_DACBIAS_MASK, PWD_DACBIAS_ON);
+	rk817_i2srx_restore(component);
+	mutex_unlock(&rk817->i2s_lock);
 
 	return 0;
 }
 
 static int rk817_restart_adc_digital_clk(struct snd_soc_component *component)
 {
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&rk817->i2s_lock);
 	snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 				      ADC_DIG_CLK_MASK, ADC_DIG_CLK_DIS);
 	usleep_range(500, 600);
 	snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 				      ADC_DIG_CLK_MASK, ADC_DIG_CLK_EN);
 	DBG("%s: %d - Capture DIG CLK OPS\n", __func__, __LINE__);
+	rk817_i2stx_restore(component);
+	mutex_unlock(&rk817->i2s_lock);
 
 	return 0;
 }
 
 static int rk817_restart_adc_digital_clk_and_apll(struct snd_soc_component *component)
 {
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	mutex_lock(&rk817->i2s_lock);
 	snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 				      ADC_DIG_CLK_MASK, ADC_DIG_CLK_DIS);
 	usleep_range(500, 600);
@@ -377,6 +424,8 @@ static int rk817_restart_adc_digital_clk_and_apll(struct snd_soc_component *comp
 	snd_soc_component_update_bits(component, RK817_CODEC_APLL_CFG5,
 				      PLL_PW_DOWN, PLL_PW_UP);
 	usleep_range(500, 600);
+	rk817_i2stx_restore(component);
+	mutex_unlock(&rk817->i2s_lock);
 
 	return 0;
 }
@@ -1221,12 +1270,18 @@ static int rk817_digital_mute_dac(struct snd_soc_dai *dai, int mute, int stream)
 		snd_soc_component_update_bits(component,
 					      RK817_CODEC_DDAC_MUTE_MIXCTL,
 					      DACMT_ENABLE, DACMT_ENABLE);
+		mutex_lock(&rk817->i2s_lock);
+		rk817->i2srx_on = false;
+		mutex_unlock(&rk817->i2s_lock);
 		rk817_restart_dac_digital_clk(component);
 		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 					      I2SRX_EN_MASK, I2SRX_DIS);
 	} else {
+		mutex_lock(&rk817->i2s_lock);
+		rk817->i2srx_on = true;
 		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 					      I2SRX_EN_MASK, I2SRX_EN);
+		mutex_unlock(&rk817->i2s_lock);
 		snd_soc_component_update_bits(component,
 					      RK817_CODEC_DDAC_MUTE_MIXCTL,
 					      DACMT_ENABLE, DACMT_DISABLE);
@@ -1279,7 +1334,10 @@ static int rk817_digital_mute_dac(struct snd_soc_dai *dai, int mute, int stream)
 static int rk817_digital_mute_adc(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
 
+	mutex_lock(&rk817->i2s_lock);
+	rk817->i2stx_on = !mute;
 	if (mute) {
 		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 					      I2STX_EN_MASK, I2STX_DIS);
@@ -1289,6 +1347,7 @@ static int rk817_digital_mute_adc(struct snd_soc_dai *dai, int mute, int stream)
 		snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE,
 					      I2STX_CKE_EN, I2STX_CKE_EN);
 	}
+	mutex_unlock(&rk817->i2s_lock);
 
 	return 0;
 }
@@ -1324,6 +1383,19 @@ static void rk817_codec_shutdown(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
 	struct snd_soc_component *component = dai->component;
+	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+
+	/*
+	 * System resume unmutes every open stream, even one that never got
+	 * hw_params. Such a stream closes without a mute, so clear its
+	 * i2srx_on/i2stx_on here.
+	 */
+	mutex_lock(&rk817->i2s_lock);
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		rk817->i2srx_on = false;
+	else
+		rk817->i2stx_on = false;
+	mutex_unlock(&rk817->i2s_lock);
 
 	/**
 	 * Note: The following configurations will take effect when i2s bclk
@@ -1436,6 +1508,7 @@ static int rk817_probe(struct snd_soc_component *component)
 	clk_prepare_enable(rk817->mclk);
 	rk817_reset(component);
 	mutex_init(&rk817->clk_lock);
+	mutex_init(&rk817->i2s_lock);
 	rk817->clk_capture = 0;
 	rk817->clk_playback = 0;
 
@@ -1459,6 +1532,7 @@ static void rk817_remove(struct snd_soc_component *component)
 	rk817_codec_power_down(component, RK817_CODEC_ALL);
 	snd_soc_component_exit_regmap(component);
 	mutex_destroy(&rk817->clk_lock);
+	mutex_destroy(&rk817->i2s_lock);
 	clk_disable_unprepare(rk817->mclk);
 	mdelay(10);
 
