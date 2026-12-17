@@ -1782,7 +1782,8 @@ static int mis20s1_initialize_controls(struct mis20s1 *mis20s1)
 	handler->lock = &mis20s1->mutex;
 
 	mis20s1->link_freq = v4l2_ctrl_new_int_menu(handler, NULL, V4L2_CID_LINK_FREQ,
-			     0, 0, link_freq_menu_items);
+			     ARRAY_SIZE(link_freq_menu_items) - 1, 0,
+			     link_freq_menu_items);
 	if (mis20s1->link_freq)
 		mis20s1->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
