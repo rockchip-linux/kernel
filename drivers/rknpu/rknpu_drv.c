@@ -577,8 +577,7 @@ static int rknpu_release(struct inode *inode, struct file *file)
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(entry->dmabuf, entry->attachment);
 
-		if (!entry->owner)
-			dma_buf_put(entry->dmabuf);
+		dma_buf_put(entry->dmabuf);
 
 		list_del(&entry->head);
 		kfree(entry);
