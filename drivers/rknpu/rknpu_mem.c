@@ -126,9 +126,18 @@ int rknpu_mem_create_ioctl(struct rknpu_device *rknpu_dev, struct file *file,
 		rknpu_obj->dmabuf = dmabuf;
 		rknpu_obj->owner = 1;
 
+		/*
+		 * Keep a driver reference until RKNPU_MEM_DESTROY or release;
+		 * dma_buf_fd() transfers the initial one to the fd, which
+		 * userspace can close before this ioctl returns.
+		 */
+		get_dma_buf(dmabuf);
+
 		fd = dma_buf_fd(dmabuf, O_CLOEXEC | O_RDWR);
 		if (fd < 0) {
 			LOG_ERROR("dmabuf fd get failed\n");
+			/* Drop driver ref; err_free_dma_buf frees the buffer */
+			dma_buf_put(dmabuf);
 			ret = -EFAULT;
 			goto err_free_dma_buf;
 		}
@@ -269,8 +278,7 @@ int rknpu_mem_destroy_ioctl(struct rknpu_device *rknpu_dev, struct file *file,
 						  DMA_BIDIRECTIONAL);
 		dma_buf_detach(rknpu_obj->dmabuf, rknpu_obj->attachment);
 
-		if (!rknpu_obj->owner)
-			dma_buf_put(rknpu_obj->dmabuf);
+		dma_buf_put(rknpu_obj->dmabuf);
 
 		kfree(rknpu_obj);
 	}
